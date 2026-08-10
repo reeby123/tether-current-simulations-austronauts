@@ -4,4 +4,12 @@ Derives the tether current predicted to be generated across an electrodynamic te
 ## Key Files
 TetherSimMain.py --> Main run file input tether properties and satellite properties, determines orbital deflection, current profiles of tether etc. 
 
+Physics/tether_current_determination.py --> current models for EDT, to be iterated on as progress appears
+
+Simulated_Current_Telemetry --> Used to develop predicted current profiles along tethers length. Input to plot_tether_current_profiles.m
+
+Other telemetry data
+
+
+
 
