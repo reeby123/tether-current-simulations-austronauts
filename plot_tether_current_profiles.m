@@ -1,3 +1,5 @@
+tether_length = 100;
+
 % Load data
 T = readtable('Simulated_Current_Telemetry.csv');
 
@@ -12,10 +14,10 @@ end
 I_data = T{:, currentCols};   % rows = time steps, columns = position points P1..P9
 
 nPoints = size(I_data, 2);
-s_data = linspace(0, 100, nPoints);
-s = linspace(0, 100, 1000);
+s_data = linspace(0, tether_length, nPoints);
+s = linspace(0, tether_length, 1000);
 
-rowsToPlot = 2:250:size(I_data, 1);   % skip row 1, then every 200th row after
+rowsToPlot = 2:20:size(I_data, 1);   % skip row 1, then every 200th row after
 
 figure
 hold on

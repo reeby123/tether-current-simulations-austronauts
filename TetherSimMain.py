@@ -32,7 +32,7 @@ init_time = [2026, 1, 1, 0, 0, 0]  # [year, month, day, hour, minute, second]
 init_time = datetime(*init_time)
 satellite_mass = 50  # mass of the satellite in kg
 tether_length = int(input("Tether Length in m: "))  # length of the tether in meters
-tether_thickness = 0.0001  # thickness of the tether in meters
+tether_thickness = float(input("Tether diameter (m): "))  # thickness of the tether in meters
 volt_bias = int(input("Volt Bias: "))
 
 orbital_velo = np.sqrt(Earth_G*Earth_Mass / init_orbit[0])

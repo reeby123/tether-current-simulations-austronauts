@@ -7,9 +7,24 @@ from datetime import datetime
 import iricore
 import astropy.units as u
 from wmm import wmm_calc
-from .iri_wmm_determination import get_iri_parameters
+from Physics.FinalTetherCurrentModels.iri_wmm_determination import get_iri_parameters
 from scipy import constants
 from scipy.integrate import cumulative_trapezoid
+from scipy.special import erfcx
+
+# Ion composition used by the current model (single source of truth)
+_AMU = constants.m_p
+ION_MASS = {'O_plus': 16 * _AMU, 'He_plus': 4 * _AMU, 'H_plus': _AMU,
+            'NO_plus': 30 * _AMU, 'O_2plus': 32 * _AMU}
+ION_FRACTION = {'O_plus': 0.75, 'He_plus': 0.05, 'H_plus': 0.2,
+                'NO_plus': 0.0, 'O_2plus': 0.0}
+ION_CHARGE = {'O_plus': 1, 'He_plus': 1, 'H_plus': 1, 'NO_plus': 1, 'O_2plus': 2}
+
+
+def equivalent_ion_mass():
+    """Equivalent ion mass (kg) used by oml_tether_current for the ion current."""
+    return sum(ION_FRACTION[k] * np.sqrt(ION_CHARGE[k] ** 3 / ION_MASS[k])
+               for k in ION_MASS) ** (-2)
 
 
 def get_motional_emf(v_north, v_east, Bn, Be, Bd, tether_length):
@@ -20,109 +35,62 @@ def get_motional_emf(v_north, v_east, Bn, Be, Bd, tether_length):
     return V_emf, Bn_T, Be_T, Bd_T
 
 def oml_tether_current(V_bias, Ne, Te_K, V_plasma, V_emf, tether_length, tether_radius):
-    
-    ## Constants 
-    amu = constants.m_p        # amu unit
-    me  = constants.m_e        # Electron mass (kg)
-    e   = constants.e          # Elementary charge (C)
-    kB  = constants.k          # Boltzmann constant 
 
-    class  ions:                # ion species present in the ionosphere
-        mass = {             # respective ion masses (fixed)
-            'O_plus': 16 * amu,
-            'He_plus':  4 * amu,
-            'H_plus' : amu,
-            'NO_plus' : (14 + 16) * amu,
-            'O_2plus' : (16 + 16) * amu,
-            }
-        constit = {             # ionosphere composition (changes with altitude)
-            'O_plus': 0.75,
-            'He_plus': 0.05,
-            'H_plus': 0.2,
-            'NO_plus': 0,
-            'O_2plus': 0,
-            }
-        charge = {              # ion integer charge (fixed)
-            'O_plus': 1,
-            'He_plus': 1,
-            'H_plus': 1,
-            'NO_plus': 1,
-            'O_2plus': 2,
-            }
-        
-    mi = sum(ions.constit[k] * ions.mass[k] for k in ions.mass) # ion weighted average mass
-    mi_eq = sum(ions.constit[k] * np.sqrt(ions.charge[k]**3/ions.mass[k]) \
-                for k in ions.mass)**(-2)  # ion equivalent mass
-        
-    tether_diamater = 2 * tether_radius
-    
-    s = np.linspace(0, tether_length, 1000) # position along tether
-    N = len(Ne) # number of points throughout orbit
-    I_avg, I_e_avg, I_i_avg, V_float = np.zeros(N), np.zeros(N), np.zeros(N), np.zeros(N) # initialising storage arrays
+    ## Constants
+    amu = constants.m_p
+    me  = constants.m_e
+    e   = constants.e
+    kB  = constants.k
 
-    if V_emf == 0: # avoids EMFs induced of 0 to ensure no indefinite solutions
+    mi_eq = equivalent_ion_mass()
+
+    s = np.linspace(0, tether_length, 100)
+    N = len(Ne)
+    I_avg, I_e_avg, I_i_avg, V_float = np.zeros(N), np.zeros(N), np.zeros(N), np.zeros(N)
+
+    if V_emf == 0:
         pass
     else:
+        # Current DOWN the tether is positive; sign mirrors the curve for V_emf < 0.
+        sign = np.sign(V_emf)
         Te_eV = kB * Te_K / e
 
-        V_float = V_plasma - Te_eV * np.log(
-            np.sqrt(mi_eq / (2 * np.pi * me))
-        )
-        
-        V_eff = V_bias + V_float
-        
-        dV = (
-            V_eff
-            - V_emf
-            - V_plasma
-            + (V_emf / tether_length) * s
-        )
-        
-        Ci = (
-            (2 / 3)
-            * tether_length / V_emf
-            * e * Ne
-            * 2 * tether_radius
-            * np.sqrt(2 * e / mi_eq)
-        )
-        
-        
-        # Local current per unit length dI/ds
-        j_e = np.zeros_like(s)
-        j_i = np.zeros_like(s)
-        
-        # Electron collection where dV > 0
-        mask_e = dV > 0
-        j_e[mask_e] = (
-            e * Ne * 2* tether_radius
-            * np.sqrt(
-                2 * e * np.maximum(dV[mask_e], 0) / me
-            )
-        )
-        
-        # Ion collection where dV <= 0
-        mask_i = dV <= 0
-        j_i[mask_i] = (
-            e * Ne * 2 * tether_radius
-            * np.sqrt(
-                2 * e * np.maximum(-dV[mask_i], 0) / mi_eq
-            )
-        )
-        
-        # Cumulative integration from s = 0
-        # I_e(0) = I_i(0) = 0
-        I_e = cumulative_trapezoid(j_e, s, initial=0)
-        I_i = cumulative_trapezoid(j_i, s, initial=0)
-        
-        # Net tether current
-        I = I_e - I_i
-        
-        # Average currents
-        I_avg = np.trapz(I, s) / tether_length
-        I_e_avg = np.trapz(I_e, s) / tether_length
-        I_i_avg = np.trapz(I_i, s) / tether_length
-        
-        # tether current profile confirm 
+        # Floating potential from electron/ion balance (no EMF), solved by iteration:
+        # exp(chi) = 2 sqrt(|chi| me / (pi mi_eq)),  chi = e (V_float - V_plasma) / kTe
+        chi = -3.7
+        for _ in range(30):
+            chi = np.log(2.0 * np.sqrt(abs(chi) * me / (np.pi * mi_eq)))
+        V_float = V_plasma + chi * Te_eV
+
+        # V_bias = potential of the ANODE end (the high-potential end) relative to the plasma.
+        # V_emf > 0: anode at s = L.  V_emf < 0: anode at s = 0.
+        frac = (1.0 - s / tether_length) if V_emf > 0 else (s / tether_length)
+        dV = V_bias - abs(V_emf) * frac          # local tether potential minus plasma (V)
+        chi_s = dV / Te_eV
+
+        # Electron current per metre: full cylindrical OML.
+        #   dV >= 0: I_th * (erfcx(sqrt(chi)) + 2 sqrt(chi/pi))   (-> your sqrt(dV) law at large chi)
+        #   dV <  0: I_th * exp(chi)                              (thermal retardation)
+        chi_pos = np.maximum(chi_s, 0.0)
+        f_e = np.where(chi_s >= 0,
+                       erfcx(np.sqrt(chi_pos)) + 2.0 * np.sqrt(chi_pos / np.pi),
+                       np.exp(np.minimum(chi_s, 0.0)))
+        j_e = e * Ne * tether_radius * np.sqrt(2.0 * np.pi * kB * Te_K / me) * f_e
+
+        # Ion current per metre where the tether is below plasma potential (unchanged law)
+        j_i = np.where(dV < 0,
+                       e * Ne * 2 * tether_radius * np.sqrt(2 * e * np.maximum(-dV, 0.0) / mi_eq),
+                       0.0)
+
+        I_e = sign * cumulative_trapezoid(j_e, s, initial=0)
+        I_i = -sign * cumulative_trapezoid(j_i, s, initial=0)
+        I = I_e + I_i
+
+        _tz = getattr(np, "trapezoid", None) or np.trapz
+        I_avg = _tz(I, s) / tether_length
+        I_e_avg = _tz(I_e, s) / tether_length
+        I_i_avg = _tz(I_i, s) / tether_length
+
         I_endpoint = I[-1]
         I_min = min(I)
 
