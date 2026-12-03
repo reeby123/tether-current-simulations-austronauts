@@ -2549,7 +2549,7 @@ class MainWindow(QtWidgets.QMainWindow):
             c.write(f"  P{k + 1:<3}{r.s[k]:>9.2f}{alt[k]:>11.4f}{r.f_mag[i, j, k]:>14.4e}"
                     f"{('-' if np.isnan(d) else f'{d:.2f}'):>15}")
         c.write(f"  total force = {r.F_total[i, j]:.4e} N at {r.F_bearing[i, j]:.2f} deg from true north")
-
+    
     def cmd_summary(self):
         self.need_results()
         r = self.results
@@ -2557,6 +2557,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not np.isfinite(r.F_total).any():
             c.write("No valid force data (zero EMF everywhere?).", RED)
             return
+    
         flat = np.nanargmax(r.F_total)
         i, j = np.unravel_index(flat, r.F_total.shape)
         c.write("Summary")
@@ -2566,8 +2567,9 @@ class MainWindow(QtWidgets.QMainWindow):
         c.write(f"  peak force per metre = {np.nanmax(r.f_mag):.4e} N/m")
         c.write(f"  motional EMF range = {np.nanmin(r.env['V_emf']):+.3f} to {np.nanmax(r.env['V_emf']):+.3f} V")
         c.write(f"  electron density   = {np.nanmin(r.env['ne']):.2e} to {np.nanmax(r.env['ne']):.2e} m^-3")
+    
         fm = mean_force_per_metre(r)
-        fm_len = np.mean(fm, axis=1)                    # along the tether, per orbit point
+        fm_len = np.mean(fm, axis=1)  # along tether, per orbit point
         good = np.isfinite(fm_len)
         if good.any():
             kp = int(np.nanargmax(np.abs(fm_len)))
@@ -2589,21 +2591,34 @@ class MainWindow(QtWidgets.QMainWindow):
                     B_perp = np.hypot(_s(pt.Bn), _s(pt.Be)) * 1e-9
                     c.write(f"    at s = {s_c[-1]:g} m (tether end) = {B_perp * I_bar[-1]:+.4e} N/m   "
                             f"(at s = 0: {B_perp * I_bar[0]:+.3e})")
-
-        # ---- force per metre at the end-mass end of the tether, for each bias, averaged over the orbit ----
-        f_end = end_mass_force_per_metre(r)             # (n_orb, n_bias), signed
-        if np.isfinite(f_end).any():
-            n_ok = int(np.isfinite(f_end).all(axis=1).sum())
-            by_bias = np.nanmean(f_end, axis=0)         # mean over the orbit, for each bias
-            by_bias_mag = np.nanmean(np.abs(f_end), axis=0)
-            c.write(f"  force per metre at the end-mass end of the tether (s = {r.p.length:g} m), "
-                    f"for each bias, averaged over the orbit ({n_ok} orbit points, {r.p.duration_h:g} h):")
-            c.write("    + = along each orbit point's reference bearing (the direction for downward current)")
-            c.write(f"    {'V_bias (V)':>11}{'mean signed (N/m)':>22}{'mean |force| (N/m)':>22}")
-            for v_b, m_s, m_a in zip(r.V_bias, by_bias, by_bias_mag):
-                c.write(f"    {v_b:>+11.2f}{m_s:>+22.4e}{m_a:>22.4e}")
-            c.write(f"    {'all biases':>11}{np.nanmean(sweep_mean(r, f_end)):>+22.4e}"
-                    f"{np.nanmean(sweep_mean(r, np.abs(f_end))):>22.4e}   (bias-averaged, trapezoid rule)")
+    
+        # Average end-mass force per unit length over the bias sweep at each orbit
+        # point, then report the orbit mean and its one-standard-deviation range.
+        f_end = end_mass_force_per_metre(r)  # (n_orb, n_bias), signed N/m
+        valid_bias_counts = np.isfinite(f_end).sum(axis=1)
+        orbit_averaged_f_end = np.divide(
+            np.nansum(f_end, axis=1),
+            valid_bias_counts,
+            out=np.full(len(r.t_min), np.nan),
+            where=valid_bias_counts > 0,
+        )
+        valid_orbit_averages = orbit_averaged_f_end[np.isfinite(orbit_averaged_f_end)]
+    
+        if valid_orbit_averages.size:
+            end_mean = float(np.mean(valid_orbit_averages))
+            end_std = float(np.std(valid_orbit_averages))
+            c.write(
+                f"  end-mass force per unit length (bias-averaged at each orbit point): "
+                f"{end_mean:+.4e} ± {end_std:.4e} N/m (mean ± 1σ)"
+            )
+            c.write(
+                f"    1σ range = [{end_mean - end_std:+.4e}, "
+                f"{end_mean + end_std:+.4e}] N/m "
+                f"across {valid_orbit_averages.size} valid orbit points"
+            )
+        else:
+            c.write("  No valid end-mass force-per-unit-length data.")
+    
 
     def cmd_export(self):
         self.need_results()
