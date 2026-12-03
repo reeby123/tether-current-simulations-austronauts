@@ -8,12 +8,18 @@ console below it; both change the same values). Results appear in the console
 and in the tabs on the right:
 
     Forces       force per metre along the tether, total force vs bias / time
-    IV curves    the measured current-voltage sweep at each orbit point, with the plasma density
-                 and temperature recovered from it compared against the values the simulation used
+    Current profile  the current along the tether that the force model uses, with the currents at the
+                 force points, and against bias
+    ADCS torque  the restoring torque the ADCS must supply to hold the tether against the Lorentz force
+    IV curves    the current-voltage sweep at each orbit point (with CSV export)
     Animation    3D animation of the tether vibrating under the time-varying bias,
-                 split into in-plane (along-track) and out-of-plane (cross-track) motion
+                 split into x (along-track) and y (cross-track) motion, with a force arrow
+                 that flips with the direction of the current
     Positions    where each force point sits (orbit position + tether schematic)
     Environment  plasma density/temperature, magnetic field, EMF along the orbit
+
+Animation axis convention: x = along-track (+ = direction of travel), y = cross-track
+(+ = left of travel), z = up, away from the Earth's surface (right-handed).
 
 The force model uses the current profile along the tether returned by the Physics model, so the
 current varies along the tether. Set ATTENUATE_CURRENT = False below to force a uniform current
@@ -35,6 +41,7 @@ import html
 import shlex
 import contextlib
 import traceback
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -62,14 +69,13 @@ from Physics.FinalTetherCurrentModels.iri_wmm_determination import (
 from Physics.FinalTetherCurrentModels.tether_current_determination import (
     get_motional_emf,
     oml_tether_current,
-    equivalent_ion_mass,
 )
 from Tether_Data_Sim import (
     Earth_Rad, Earth_Mass, Earth_G,
     MATERIALS, OUTPUT_DIR, EMF_CHECK_TOL,
     lorentz_force, tether_modal_analysis, orbit_velocity_directions,
-    analyze_iv_curve, preamp_transfer_function, derive_current_from_voltage,
-    K_PER_EV, SAT_TOL, V_MEASURE_OFFSET, V_MEASURE_GAIN, V_MEASURE_MIN, V_MEASURE_MAX,
+    preamp_transfer_function, derive_current_from_voltage,
+    SAT_TOL, V_MEASURE_OFFSET, V_MEASURE_GAIN, V_MEASURE_MIN, V_MEASURE_MAX,
 )
 
 # ----------------------------------------------------------------------------
@@ -87,8 +93,17 @@ ATTENUATE_CURRENT = True
 
 # False: the measured I-V current is the endpoint current itself (no preamp clamp, nothing cut off).
 # True:  pass it through the preamp model of Tether_Data_Sim.py, which clamps it to the rails
-#        (about -5 to +6 mA), so the top of each sweep is flattened and ignored by the analysis.
+#        (about -5 to +6 mA), so the top of each sweep is flattened.
 PREAMP_CLIPPING = False
+
+# Which end of the model's current profile the satellite is at. 'L': the s = L end, where the current model
+# applies the bias and the endpoint current is measured (the current is zero at s = 0). 's0': the s = 0 end.
+# This sets the lever arm of each force point in the ADCS torque calculation.
+TETHER_SATELLITE_END = "L"
+
+# Run the orbit points in parallel worker processes (set False to debug or profile serially).
+USE_PARALLEL = True
+N_WORKERS = max(1, (os.cpu_count() or 2) - 1)
 
 # ----------------------------------------------------------------------------
 # Theme
@@ -154,20 +169,23 @@ class Params:
     length: float = 100.0        # tether length (m)
     diameter: float = 1e-3       # tether diameter (m)
     sat_mass: float = 3.0       # main satellite mass (kg)
-    end_mass: float = 1.0        # nadir end mass (kg)
+    end_mass: float = 0.1        # nadir end mass (kg)
     material: str = "aluminium"
     density: float = 2700.0      # kg/m^3
     youngs: float = 69e9         # Pa
     duration_h: float = 1.0      # simulated duration (h)
-    step_s: float = 1         # orbit time step (s)
+    step_s: float = 10           # orbit time step (s)
+    prop_s: float = 10.0         # orbit propagation step (s); interpolated onto step_s if coarser
+    lookup_s: float = 100.0      # time between IRI/WMM lookups (s); points in between are interpolated
     vmin: float = -34.0         # bias sweep min (V)
     vmax: float = 30.0           # bias sweep max (V)
-    vsteps: int = 100             # bias sweep points
+    vsteps: int = 50             # bias sweep points
     points: int = 10             # force points along the tether
     damping: float = 0.02        # damping ratio at the sweep frequency (1 / step_s)
     anim_sweeps: int = 5         # number of orbit steps (= bias sweeps) to simulate
     waveform: str = "sawtooth"   # sawtooth = one vmin -> vmax ramp per orbit step; or triangle / sine
     mean_force: str = "no"       # include the cycle-mean force in the animation (yes/no)
+    attach_offset: float = 0.15  # tether attachment point below the satellite centre of mass (m)
 
 
 # key -> (label, unit, cast, minimum allowed)
@@ -181,6 +199,8 @@ PARAM_INFO = {
     "youngs":     ("Young's modulus",      "Pa",     float, 0.0),
     "duration_h": ("Duration",             "h",      float, 0.0),
     "step_s":     ("Orbit time step",      "s",      float, 0.0),
+    "prop_s":     ("Orbit propagation step", "s",     float, 0.0),
+    "lookup_s":   ("IRI/WMM lookup interval", "s",     float, 0.0),
     "vmin":       ("Sweep min voltage",    "V",      float, None),
     "vmax":       ("Sweep max voltage",    "V",      float, None),
     "vsteps":     ("Sweep points",         "",       int,   1),
@@ -189,9 +209,10 @@ PARAM_INFO = {
     "anim_sweeps": ("Sweeps to animate (1 per orbit step)", "", int, 0),
     "waveform":   ("Bias waveform",        "",       str,   None),
     "mean_force": ("Include mean force",   "yes/no", str,   None),
+    "attach_offset": ("Tether attachment below CoM", "m", float, None),
 }
 SETUP_ORDER = ["length", "sat_mass", "end_mass", "material", "duration_h",
-               "step_s", "vmin", "vmax", "vsteps"]
+               "step_s", "lookup_s", "vmin", "vmax", "vsteps"]
 
 
 def apply_param(p, key, raw):
@@ -250,55 +271,333 @@ def current_profile(out):
     return np.full(2, _s(out[5]))
 
 
+def tether_current_profiles(r, i, V_list=None):
+    """Current along the tether that the force model uses at orbit point i, for each bias in V_list
+    (default: the whole sweep). It repeats the oml_tether_current call made in run_engine with the inputs
+    of that run, so it reproduces the profile the forces were computed from (uniform and equal to the
+    endpoint current when ATTENUATE_CURRENT is False).
+    Returns (s, I, I_end): positions along the tether (m), I[j, k] = current (A) at s[k] for bias j,
+    and the endpoint current for each bias. Returns None where there is no current (zero motional EMF)."""
+    p = r.p
+    pt = r.cache.pts[i]
+    radius = p.diameter / 2.0
+    V_emf = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)[0]
+    V_list = r.V_bias if V_list is None else np.atleast_1d(V_list)
+    prof, end = [], []
+    try:
+        for Vb in V_list:
+            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius)
+            prof.append(current_profile(out))
+            end.append(_s(out[5]))
+    except UnboundLocalError:                       # the model returns nothing when the EMF is zero
+        return None
+    prof = np.array(prof)
+    return np.linspace(0.0, p.length, prof.shape[1]), prof, np.array(end)
+
+
+def _extrapolating_basis(s_pts, s_q):
+    """Piecewise-linear basis through the force points, extended linearly past the two end points.
+    Returns B with B[m, k] = value at s_q[m] of the interpolant that is 1 at force point k and 0 at the others."""
+    n = len(s_pts)
+    B = np.zeros((len(s_q), n))
+    for k in range(n):
+        y = np.zeros(n)
+        y[k] = 1.0
+        v = np.interp(s_q, s_pts, y)
+        if n >= 2:
+            lo, hi = s_q < s_pts[0], s_q > s_pts[-1]
+            v[lo] = y[0] + (y[1] - y[0]) / (s_pts[1] - s_pts[0]) * (s_q[lo] - s_pts[0])
+            v[hi] = y[-1] + (y[-1] - y[-2]) / (s_pts[-1] - s_pts[-2]) * (s_q[hi] - s_pts[-1])
+        B[:, k] = v
+    return B
+
+
+def force_point_weights(s_pts, L, lever):
+    """Quadrature weights that turn the force per metre at the force points into integrals over the tether.
+
+    q(s), the force per metre, is rebuilt from its values q_k at the force points s_pts as a cubic spline,
+    extended to both ends of the tether (a piecewise-linear fit if there are fewer than 4 points or scipy is
+    missing). Because the rebuilt q(s) is linear in the q_k, every integral is a weighted sum of them:
+        net force      F = integral q ds                   = sum_k w_net[k] q_k
+        moment         M = integral lever(s) q(s) ds       = sum_k w_mom[k] q_k
+    The integrals are evaluated with 64-point Gauss-Legendre, so the only approximation left is the shape of
+    q(s) between the force points. w_mid is the plain midpoint sum, lever(s_k) q_k L / n, for comparison."""
+    n = len(s_pts)
+    nodes, wts = np.polynomial.legendre.leggauss(64)
+    s_q, w_q = 0.5 * L * (nodes + 1.0), 0.5 * L * wts
+    try:
+        from scipy.interpolate import CubicSpline
+        basis = CubicSpline(s_pts, np.eye(n), axis=0)(s_q) if n >= 4 else _extrapolating_basis(s_pts, s_q)
+    except ImportError:
+        basis = _extrapolating_basis(s_pts, s_q)
+    return w_q @ basis, (w_q * lever(s_q)) @ basis, lever(s_pts) * (L / n)
+
+
+def tether_lever_arm(L, satellite_end=None, attach_offset=0.0):
+    """Function s -> distance (m) from the satellite's centre of mass to the tether point at profile position s.
+    The satellite is at the s = L end of the current profile (where the model applies the bias and the
+    endpoint current is measured) unless TETHER_SATELLITE_END = 's0'. attach_offset is how far below the
+    centre of mass the tether is attached."""
+    end = TETHER_SATELLITE_END if satellite_end is None else satellite_end
+    if end == "s0":
+        return lambda s: attach_offset + np.asarray(s, dtype=float)
+    return lambda s: attach_offset + (L - np.asarray(s, dtype=float))
+
+
+def adcs_restoring_torque(r, attach_offset=0.0, satellite_end=None):
+    """Torque the ADCS must supply to cancel the torque the tether puts on the satellite.
+
+    The tether is flexible, so it can pull on the satellite only at the attachment point and transmits no
+    moment. In quasi-static balance the tether and end mass carry the Lorentz load, so the force the tether
+    exerts on the satellite is the net lateral Lorentz force
+        F = integral q(s) ds        (horizontal, perpendicular to B; q = signed force per metre)
+    found from the force points as a cubic-spline integral (see force_point_weights). It acts at the
+    attachment point, attach_offset below the satellite's centre of mass along the local vertical, so the
+    torque about the centre of mass is  tau = r_att x F,  of size  M = attach_offset * F, about a horizontal
+    axis perpendicular to the force. The ADCS torque that cancels it is -M, split into roll (along-track
+    axis) and pitch (cross-track axis); yaw is zero. If the tether is attached at the centre of mass
+    (attach_offset = 0) the torque is zero. satellite_end is kept for compatibility and is not used.
+    Shapes are (n_orb, n_bias). Positive q is along each orbit point's reference bearing."""
+    L = r.p.length
+    lever = lambda s: attach_offset + 0.0 * np.asarray(s, dtype=float)      # one lever arm: the attachment offset
+    w_net, w_mom, w_mid = force_point_weights(r.s, L, lever)               # w_mom = offset * w_net
+    q = np.where(r.f_mag == 0.0, 0.0, r.f_mag * np.cos(np.radians(r.f_dir - r.ref_bearing[:, None, None])))
+    M = np.einsum("ijk,k->ij", q, w_mom)
+    vb = np.degrees(np.arctan2([_s(pt.v_east) for pt in r.cache.pts], [_s(pt.v_north) for pt in r.cache.pts]))
+    delta = np.radians(r.ref_bearing - vb)[:, None]
+    return SimpleNamespace(
+        q=q, M=M, M_mid=np.einsum("ijk,k->ij", q, w_mid), F=np.einsum("ijk,k->ij", q, w_net),
+        roll=M * np.sin(delta), pitch=-M * np.cos(delta), mag=np.abs(M),
+        w_mom=w_mom, w_mid=w_mid, w_net=w_net, attach_offset=attach_offset,
+        satellite_end=TETHER_SATELLITE_END if satellite_end is None else satellite_end)
+
+
+def sweep_mean(r, x):
+    """Average of x (n_orb, n_bias) over the bias sweep, by the trapezoid rule."""
+    V = r.V_bias
+    if len(V) < 2:
+        return x[:, 0]
+    trapz = getattr(np, "trapezoid", None) or np.trapz
+    return trapz(x, V, axis=1) / (V[-1] - V[0])
+
+
+def adcs_summary_lines(r, T, i, j):
+    """Text summary of the ADCS torque at orbit point i and bias index j, for the tab and the console."""
+    bias = r.V_bias[j]
+    mean_roll, mean_pitch, mean_mag = sweep_mean(r, T.roll)[i], sweep_mean(r, T.pitch)[i], sweep_mean(r, T.mag)[i]
+    peak = np.nanmax(T.mag[i]) if np.isfinite(T.mag[i]).any() else np.nan
+    out = [f"Orbit point {i + 1}, V_bias = {bias:+.2f} V  (flexible tether, attached {T.attach_offset:g} m "
+           f"below the centre of mass)",
+           f"  net lateral force the tether exerts on the satellite   F = {T.F[i, j]:+.4e} N  "
+           f"(+ = along bearing {r.ref_bearing[i]:.1f} deg)",
+           f"  torque about the CoM from that force                   M = {T.attach_offset:g} m x F = {T.M[i, j]:+.4e} N m",
+           f"  ADCS restoring torque             roll (along-track) = {T.roll[i, j]:+.4e} N m,  "
+           f"pitch (cross-track) = {T.pitch[i, j]:+.4e} N m,  yaw = 0",
+           f"                                    magnitude = {T.mag[i, j]:.4e} N m",
+           f"  over this orbit point's bias sweep: mean (steady part) roll {mean_roll:+.3e}, pitch {mean_pitch:+.3e}, "
+           f"|M| mean {mean_mag:.3e}; peak |M| {peak:.3e} N m"]
+    if np.isfinite(T.mag).any():
+        k = np.unravel_index(np.nanargmax(T.mag), T.mag.shape)
+        out.append(f"  whole run: peak |torque| = {T.mag[k]:.4e} N m at orbit point {k[0] + 1}, V_bias = {r.V_bias[k[1]]:+.1f} V")
+    if T.attach_offset == 0:
+        out.append("  NOTE: attach_offset = 0 (tether attached at the centre of mass), so the torque is zero. "
+                   "Set attach_offset to the real offset, e.g. 0.15 for the bottom of a 3U cubesat.")
+    elif np.isfinite(T.F[i, j]) and T.F[i, j] != 0:
+        out.append(f"  net force from the {len(r.s)} force points: spline integral vs simple midpoint sum "
+                   f"differ by {100 * (T.M_mid[i, j] / T.M[i, j] - 1):+.2f} %")
+    return out
+
+
 def build_orbit_cache(p, log, progress):
-    """Propagate the orbit and look up the plasma and magnetic field at every orbit point.
+    """Propagate the orbit and look up the plasma and magnetic field along it.
+    IRI and WMM are evaluated on a coarse grid of orbit points and interpolated in between.
     None of this depends on the tether, so it is reused unless duration or time step change."""
     orbital_velo = np.sqrt(Earth_G * Earth_Mass / INIT_ORBIT[0])
     sim = TetherSim(list(INIT_ORBIT), INIT_TIME, p.sat_mass, p.length, p.diameter, 0, orbital_velo)
     # No tether-current feedback into the orbit: pure two-body motion (as in Tether_Data_Sim.py)
     sim.CurrentCalc.calculate = lambda *a, **k: (0.0, 0.0, 0.0, 0.0, 0.0, np.array([0.0]))
 
-    log("Propagating orbit ...")
+    prop_dt = max(p.step_s, p.prop_s)                   # propagate no finer than needed
+    log(f"Propagating orbit (step {prop_dt:g} s"
+        + (f", interpolated onto the {p.step_s:g} s grid" if prop_dt > p.step_s else "") + ") ...")
     with contextlib.redirect_stdout(io.StringIO()):     # silence TetherSim's per-step prints
-        sim.simulate(p.duration_h * 3600.0, p.step_s, debug=False)
+        sim.simulate(p.duration_h * 3600.0, prop_dt, debug=False)
 
-    n_orb = len(sim.latlonalts)
-    dlls, flipped = orbit_velocity_directions(sim.latlonalts, sim.dlatlons)
+    lla, dll_raw, velos = sim.latlonalts, sim.dlatlons, sim.velos
+    if prop_dt > p.step_s:
+        n_c = len(lla)
+        t_c = np.arange(n_c) * prop_dt
+        t_f = np.arange(int(round((n_c - 1) * prop_dt / p.step_s)) + 1) * p.step_s
+
+        def resample(a):
+            a = np.asarray(a, dtype=float)
+            flat = a.reshape(len(a), -1)
+            cols = [np.interp(t_f, t_c, flat[:, c]) for c in range(flat.shape[1])]
+            return np.column_stack(cols).reshape((len(t_f),) + a.shape[1:])
+
+        lla = np.array(lla, dtype=float)
+        lon0 = lla[:, 1].copy()
+        lla[:, 1] = np.degrees(np.unwrap(np.radians(lon0)))     # no jump at the +-180 deg wrap
+        lla, dll_raw, velos = resample(lla), resample(dll_raw), resample(velos)
+        lla[:, 1] = np.mod(lla[:, 1], 360.0) if lon0.min() >= 0 else (lla[:, 1] + 180.0) % 360.0 - 180.0
+
+    n_orb = len(lla)
+    dlls, flipped = orbit_velocity_directions(lla, dll_raw)
     if flipped:
         log(f"WARNING: velocity direction at orbit point(s) {[k + 1 for k in flipped]} pointed against "
             "the motion and was reversed.")
-    log(f"Looking up plasma and magnetic field at {n_orb} orbit points ...")
-    pts = []
-    for i in range(n_orb):
-        lat, lon, alt = sim.latlonalts[i]
-        speed = sim.velos[i]
-        dll = dlls[i]
-        norm = np.linalg.norm(dll)
+
+    stride = max(1, int(round(p.lookup_s / p.step_s)))
+    idx = sorted(set(range(0, n_orb, stride)) | {n_orb - 1})
+    log(f"Looking up plasma and magnetic field at {len(idx)} of {n_orb} orbit points "
+        f"(every {stride * p.step_s:g} s, interpolated in between) ...")
+    samples = []
+    for c, i in enumerate(idx):
+        lat, lon, alt = lla[i]
         t = INIT_TIME + timedelta(seconds=i * p.step_s)
         iri = get_iri_parameters(t, alt, lat, lon)
         wmm = get_wmm_parameters(t, alt, lat, lon)
+        samples.append({"ne": iri["ne"], "Te": iri["Te"], "Ti": iri["Ti"] if "Ti" in iri else None,
+                        "Bn": wmm["Bn"], "Be": wmm["Be"], "Bd": wmm["Bd"]})
+        progress(int(100 * (c + 1) / len(idx)))
+
+    k_all = np.arange(n_orb)
+    xs = np.asarray(idx, dtype=float)
+
+    def interp(key, log_scale=False):
+        """Value of samples[...][key] at every orbit point, in the same array shape the lookup returned."""
+        ys = np.array([_s(sm[key]) for sm in samples])
+        if log_scale and np.all(ys > 0):
+            full = np.exp(np.interp(k_all, xs, np.log(ys)))
+        else:
+            full = np.interp(k_all, xs, ys)
+        shape = np.shape(np.asarray(samples[0][key], dtype=float))
+        return [np.zeros(shape) + v for v in full]
+
+    ne_all, Te_all = interp("ne", True), interp("Te")
+    Ti_all = interp("Ti") if samples[0]["Ti"] is not None else [None] * n_orb
+    Bn_all, Be_all, Bd_all = interp("Bn"), interp("Be"), interp("Bd")
+
+    pts = []
+    for i in range(n_orb):
+        lat, lon, alt = lla[i]
+        speed = velos[i]
+        dll = dlls[i]
+        norm = np.linalg.norm(dll)
         pts.append(SimpleNamespace(
-            time=t, lat=lat, lon=lon, alt=alt, speed=speed,
+            time=INIT_TIME + timedelta(seconds=i * p.step_s), lat=lat, lon=lon, alt=alt, speed=speed,
             v_north=speed * dll[0] / norm, v_east=speed * dll[1] / norm,
-            ne=iri["ne"], Te=iri["Te"], Ti=iri["Ti"] if "Ti" in iri else None,
-            Bn=wmm["Bn"], Be=wmm["Be"], Bd=wmm["Bd"],
+            ne=ne_all[i], Te=Te_all[i], Ti=Ti_all[i], Bn=Bn_all[i], Be=Be_all[i], Bd=Bd_all[i],
         ))
-        progress(int(100 * (i + 1) / n_orb))
-    return SimpleNamespace(key=(p.duration_h, p.step_s), pts=pts)
+    return SimpleNamespace(key=(p.duration_h, p.step_s, p.prop_s, p.lookup_s), pts=pts)
+
+
+def mean_force_per_metre(r):
+    """Sweep-averaged force per metre (N/m) at every orbit point and force point, shape (n_orb, n_pts).
+    Each force is resolved along the orbit point's reference bearing (+ = the direction for downward
+    current), then averaged over the bias sweep. NaN where there is no force data."""
+    f_signed = r.f_mag * np.cos(np.radians(r.f_dir - r.ref_bearing[:, None, None]))
+    V = r.V_bias
+    if len(V) < 2:
+        return f_signed[:, 0, :]
+    trapz = getattr(np, "trapezoid", None) or np.trapz
+    return trapz(f_signed, V, axis=1) / (V[-1] - V[0])
+
+
+def end_mass_force_per_metre(r):
+    """Force per metre (N/m) at the end-mass end of the tether (s = L, where the endpoint current is
+    measured and where the animation's force arrow acts), for every orbit point and bias, shape
+    (n_orb, n_bias): B_perp x I_end, where B_perp = |l x B| in T = N/m per A for a vertical tether.
+    Signed: + = along each orbit point's reference bearing (the direction for downward current).
+    NaN where there is no current (zero motional EMF)."""
+    B_perp = np.hypot(r.env["Bn"], r.env["Be"]) * 1e-9
+    return B_perp[:, None] * r.iv_Iend
+
+
+def _iv_limits():
+    """(low, high) current limits (A) used by the I-V analysis."""
+    if PREAMP_CLIPPING:
+        return ((V_MEASURE_MIN - V_MEASURE_OFFSET) / V_MEASURE_GAIN,
+                (V_MEASURE_MAX - V_MEASURE_OFFSET) / V_MEASURE_GAIN)
+    return -1e3, 1e3                                  # far beyond any real current: nothing counts as clipped
+
+
+def _point_worker(args):
+    """Everything run_engine does for ONE orbit point: the bias sweep and the forces.
+    lorentz_force is called once per point with a unit current; the force per metre at each force point is
+    then |I| x (that result), with the direction flipped for negative current."""
+    i, pt, p, V_bias = args
+    radius = p.diameter / 2.0
+    n_pts, n_v = p.points, len(V_bias)
+    s_pts = (np.arange(n_pts) + 0.5) * p.length / n_pts
+    V_emf, _, _, _ = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)
+
+    res = SimpleNamespace(
+        i=i, skipped=False, warning=None, ref_bearing=np.nan,
+        f_mag=np.full((n_v, n_pts), np.nan), f_dir=np.full((n_v, n_pts), np.nan),
+        iv_I=np.full(n_v, np.nan), iv_Iend=np.full(n_v, np.nan),
+        env=dict(lat=pt.lat, lon=pt.lon, alt_km=pt.alt, speed=pt.speed, ne=_s(pt.ne), Te=_s(pt.Te),
+                 Ti=_s(pt.Ti) if pt.Ti is not None else np.nan,
+                 Bn=_s(pt.Bn), Be=_s(pt.Be), Bd=_s(pt.Bd),
+                 Bmag=float(np.sqrt(_s(pt.Bn) ** 2 + _s(pt.Be) ** 2 + _s(pt.Bd) ** 2)),
+                 V_emf=_s(V_emf), V_float=np.nan))
+
+    try:
+        for j, Vb in enumerate(V_bias):
+            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius)
+            I = current_profile(out)
+            res.iv_Iend[j] = _s(out[5])
+            res.iv_I[j] = (derive_current_from_voltage(preamp_transfer_function(res.iv_Iend[j]))
+                           if PREAMP_CLIPPING else res.iv_Iend[j])
+            if j == 0:
+                res.env["V_float"] = _s(out[4])
+                unit = lorentz_force(np.ones(2), p.length, pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd,
+                                     V_emf, n_points=n_pts)
+                g_pos = np.asarray(unit["f_mag_N_per_m"], dtype=float)      # force per metre per amp
+                d_pos = np.asarray(unit["direction_deg"], dtype=float)      # bearing for positive current
+                res.ref_bearing = unit["bearing_pos_current_deg"]
+                if np.isfinite(unit["emf_ratio"]) and abs(unit["emf_ratio"] - 1.0) > EMF_CHECK_TOL:
+                    res.warning = (f"WARNING: predicted v x B . L is {unit['emf_ratio']:.3g}x V_emf. "
+                                   "Check B units / tether direction in lorentz_force().")
+            I_pts = np.interp(s_pts, np.linspace(0.0, p.length, I.size), I)
+            res.f_mag[j] = np.abs(I_pts) * g_pos
+            res.f_dir[j] = np.where(I_pts >= 0.0, d_pos, (d_pos + 180.0) % 360.0)
+    except UnboundLocalError:                        # the model returns nothing when the EMF is zero
+        res.skipped = True
+    return res
+
+
+def _map_points(jobs, log):
+    """Yield _point_worker(job) for every job, in order, using worker processes when enabled.
+    If the pool fails part-way, the remaining points are finished serially."""
+    done = 0
+    n_workers = min(N_WORKERS, len(jobs))
+    if USE_PARALLEL and n_workers > 1 and len(jobs) >= 8:
+        log(f"Using {n_workers} worker processes.")
+        try:
+            with ProcessPoolExecutor(max_workers=n_workers) as ex:
+                for res in ex.map(_point_worker, jobs, chunksize=max(1, len(jobs) // (n_workers * 8))):
+                    done += 1
+                    yield res
+            return
+        except Exception as exc:
+            log(f"Parallel run failed ({exc!r}); finishing the remaining {len(jobs) - done} points serially.")
+    for job in jobs[done:]:
+        yield _point_worker(job)
+
 
 def run_engine(p, cache=None, log=print, progress=lambda pct: None):
     """Evaluate the Lorentz force per metre at p.points locations along the tether for every
     orbit point and every bias voltage. Reuses the orbit cache when it is still valid."""
-    if cache is not None and cache.key == (p.duration_h, p.step_s):
+    if cache is not None and cache.key == (p.duration_h, p.step_s, p.prop_s, p.lookup_s):
         log("Reusing the orbit and environment from the last run (only the forces are recomputed).")
         base = 0.0
     else:
-        cache = build_orbit_cache(p, log, lambda pct: progress(int(pct * 0.5)))
-        base = 50.0
+        cache = build_orbit_cache(p, log, lambda pct: progress(int(pct * 0.3)))
+        base = 30.0
     pts = cache.pts
     n_orb = len(pts)
     V_bias = np.linspace(p.vmin, p.vmax, p.vsteps)
-    radius = p.diameter / 2.0
     n_pts = p.points
     s_pts = (np.arange(n_pts) + 0.5) * p.length / n_pts
 
@@ -308,70 +607,33 @@ def run_engine(p, cache=None, log=print, progress=lambda pct: None):
     ref_bearing = np.full(n_orb, np.nan)
     env = {k: np.full(n_orb, np.nan) for k in
            ("lat", "lon", "alt_km", "speed", "ne", "Te", "Ti", "Bn", "Be", "Bd", "Bmag", "V_emf", "V_float")}
-    times = []
+    times = [pt.time for pt in pts]
     emf_warned = False
 
-    # I-V sweep at every orbit point, as the instrument would see it (current after the preamp
-    # model), and the plasma parameters recovered from it by the same analysis as Tether_Data_Sim.py
+    # I-V sweep at every orbit point, as the instrument would see it
     iv_I = np.full((n_orb, p.vsteps), np.nan)          # measured current (A)
     iv_Iend = np.full((n_orb, p.vsteps), np.nan)       # model current at the tether end, before the preamp (A)
-    iv = {k: np.full(n_orb, np.nan) for k in
-          ("V_float", "V_plasma", "Te_eV", "Te_K", "ne_esat", "ni_isat", "n_valid")}
-    iv_status = ["no data"] * n_orb
-    iv_area = 2.0 * np.pi * radius * p.length
-    iv_mi = equivalent_ion_mass()      # same ion mass the current model uses (kg)
-    if PREAMP_CLIPPING:
-        iv_hi = (V_MEASURE_MAX - V_MEASURE_OFFSET) / V_MEASURE_GAIN
-        iv_lo = (V_MEASURE_MIN - V_MEASURE_OFFSET) / V_MEASURE_GAIN
-    else:
-        iv_hi, iv_lo = 1e3, -1e3                      # far beyond any real current: nothing counts as clipped
+    iv_lo, iv_hi = _iv_limits()
 
     log(f"Evaluating forces: {n_orb} orbit points x {p.vsteps} bias values x {n_pts} tether points ...")
     if not ATTENUATE_CURRENT:
         log("Current taken as uniform along the tether (equal to the endpoint current); no attenuation.")
-    for i, pt in enumerate(pts):
-        times.append(pt.time)
-        V_emf, _, _, _ = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)
 
-        env["lat"][i], env["lon"][i], env["alt_km"][i], env["speed"][i] = pt.lat, pt.lon, pt.alt, pt.speed
-        env["ne"][i], env["Te"][i] = _s(pt.ne), _s(pt.Te)
-        env["Ti"][i] = _s(pt.Ti) if pt.Ti is not None else np.nan
-        env["Bn"][i], env["Be"][i], env["Bd"][i] = _s(pt.Bn), _s(pt.Be), _s(pt.Bd)
-        env["Bmag"][i] = np.sqrt(_s(pt.Bn) ** 2 + _s(pt.Be) ** 2 + _s(pt.Bd) ** 2)
-        env["V_emf"][i] = _s(V_emf)
-
-        try:
-            for j, Vb in enumerate(V_bias):
-                out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius)
-                I = current_profile(out)
-                iv_Iend[i, j] = _s(out[5])
-                iv_I[i, j] = (derive_current_from_voltage(preamp_transfer_function(iv_Iend[i, j]))
-                              if PREAMP_CLIPPING else iv_Iend[i, j])
-                if j == 0:
-                    env["V_float"][i] = _s(out[4])
-                fr = lorentz_force(I, p.length, pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, V_emf, n_points=n_pts)
-                f_mag[i, j] = fr["f_mag_N_per_m"]
-                f_dir[i, j] = fr["direction_deg"]
-                ref_bearing[i] = fr["bearing_pos_current_deg"]
-                if (not emf_warned and np.isfinite(fr["emf_ratio"])
-                        and abs(fr["emf_ratio"] - 1.0) > EMF_CHECK_TOL):
-                    log(f"WARNING: predicted v x B . L is {fr['emf_ratio']:.3g}x V_emf. "
-                        "Check B units / tether direction in lorentz_force().")
-                    emf_warned = True
-        except UnboundLocalError:
+    p_small = SimpleNamespace(length=p.length, diameter=p.diameter, points=p.points)   # light and picklable
+    jobs = [(i, pt, p_small, V_bias) for i, pt in enumerate(pts)]
+    for done, res in enumerate(_map_points(jobs, log), start=1):
+        i = res.i
+        for key, val in res.env.items():
+            env[key][i] = val
+        if res.skipped:
             log(f"WARNING: orbit point {i + 1} has zero motional EMF; skipped.")
-
-        if np.isfinite(iv_I[i]).all():
-            try:
-                res = analyze_iv_curve(V_bias, iv_I[i], iv_area, iv_mi, iv_lo, iv_hi)
-                for key in ("V_float", "V_plasma", "Te_eV", "ne_esat", "ni_isat", "n_valid"):
-                    iv[key][i] = res[key]       # V_float = linear interpolation of the zero crossing
-                iv["Te_K"][i] = res["Te_eV"] * K_PER_EV
-                iv_status[i] = ";".join(res["flags"]) if res["flags"] else "ok"
-            except Exception as exc:                      # a bad sweep must not stop the whole run
-                iv_status[i] = f"analysis_error: {exc}"
-
-        progress(int(base + (100.0 - base) * (i + 1) / n_orb))
+        else:
+            f_mag[i], f_dir[i], ref_bearing[i] = res.f_mag, res.f_dir, res.ref_bearing
+        iv_I[i], iv_Iend[i] = res.iv_I, res.iv_Iend
+        if res.warning and not emf_warned:
+            log(res.warning)
+            emf_warned = True
+        progress(int(base + (100.0 - base) * done / n_orb))
 
     # ---- Derived totals: integrate f(s) over the tether as vectors ----
     dir_rad = np.radians(np.nan_to_num(f_dir))
@@ -387,12 +649,11 @@ def run_engine(p, cache=None, log=print, progress=lambda pct: None):
     for arr in (F_total, F_bearing, F_signed):
         arr[nan_rows] = np.nan
 
-
     return SimpleNamespace(
         p=replace(p), cache=cache, times=times, t_min=np.arange(n_orb) * p.step_s / 60.0,
         V_bias=V_bias, s=s_pts, f_mag=f_mag, f_dir=f_dir, ref_bearing=ref_bearing,
         F_total=F_total, F_bearing=F_bearing, F_signed=F_signed, env=env,
-        iv_I=iv_I, iv_Iend=iv_Iend, iv=iv, iv_status=iv_status, iv_limits=(iv_lo, iv_hi), iv_clipped=PREAMP_CLIPPING,
+        iv_I=iv_I, iv_Iend=iv_Iend, iv_limits=(iv_lo, iv_hi), iv_clipped=PREAMP_CLIPPING,
     )
 
 
@@ -517,13 +778,19 @@ def run_vibration(r, i, a, log=print, progress=lambda pct: None):
                            keep_force=False)
     t = np.arange(len(Y)) * dt * stride
     V = np.array([bias_waveform(tt, a.waveform, a.vmin, a.vmax, f_mod) for tt in t])
+
+    # Current at the tether end over time, and the part of it that actually drives the motion
+    # (the cycle mean is removed unless mean_force is 'yes'). Its sign sets the force direction.
+    I_end_t = np.interp(V, V_tab, I_tab[:, -1])                    # signed endpoint current (A)
+    drive_end_t = I_end_t if keep_mean else I_end_t - float(I_mean[-1])
+
     # The force is horizontal and perpendicular to B, along bearing 'ref' for positive current.
-    # Split it against the direction of travel: along-track = in the orbital plane,
-    # cross-track = out of the orbital plane.
+    # Split it against the direction of travel: x = along-track (in the orbital plane),
+    # y = cross-track (out of the orbital plane, + = left of travel).
     v_bearing = float(np.degrees(np.arctan2(_s(pt.v_east), _s(pt.v_north))) % 360.0)
     delta = float((ref - v_bearing + 180.0) % 360.0 - 180.0)      # force, clockwise from travel direction
-    ca = float(np.cos(np.radians(delta)))                         # in-plane (along-track) share
-    cl = float(-np.sin(np.radians(delta)))                        # out-of-plane, + = left of travel
+    ca = float(np.cos(np.radians(delta)))                         # x: along-track share
+    cl = float(-np.sin(np.radians(delta)))                        # y: cross-track share, + = left of travel
     n_harm = f_mod / f1
     off = abs(f_mod - round(n_harm) * f1) / f1
     return SimpleNamespace(
@@ -531,6 +798,7 @@ def run_vibration(r, i, a, log=print, progress=lambda pct: None):
         orbit_point=i + 1, ref_bearing=float(ref), f_mod=f_mod, f1=f1, n_harm=n_harm, off=off,
         T=T, mu=mu, c0=c0, waveform=a.waveform, damping=a.damping, vmin=a.vmin, vmax=a.vmax,
         y_max=float(np.abs(Y).max()), mean_removed=not keep_mean,
+        I_end=I_end_t, drive_end=drive_end_t, I_mean_end=float(I_mean[-1]),
     )
 
 
@@ -577,9 +845,10 @@ class ParamsPanel(QtWidgets.QWidget):
     GROUPS = [
         ("Tether", ["length", "diameter", "material", "density", "youngs"]),
         ("Masses", ["sat_mass", "end_mass"]),
-        ("Orbit", ["duration_h", "step_s"]),
+        ("Orbit", ["duration_h", "step_s", "prop_s", "lookup_s"]),
         ("Bias sweep (forces)", ["vmin", "vmax", "vsteps", "points"]),
         ("Vibration animation", ["damping", "anim_sweeps", "waveform", "mean_force"]),
+        ("ADCS torque", ["attach_offset"]),
     ]
     CHOICES = {"material": ["aluminium", "copper", "other"],
                "waveform": ["sawtooth", "triangle", "sine"], "mean_force": ["no", "yes"]}
@@ -780,11 +1049,11 @@ class ForcesTab(QtWidgets.QWidget):
             self.canvas.draw_idle()
             return
         i, j = self.win.selector.values()
-        ax1 = self.fig.add_subplot(2, 2, 1)
-        ax2 = self.fig.add_subplot(2, 2, 2)
-        ax3 = self.fig.add_subplot(2, 2, 3)
-        ax4 = self.fig.add_subplot(2, 2, 4)
-        for ax in (ax1, ax2, ax3, ax4):
+        gs = self.fig.add_gridspec(2, 2)
+        ax1 = self.fig.add_subplot(gs[0, 0])
+        ax2 = self.fig.add_subplot(gs[0, 1])
+        ax3 = self.fig.add_subplot(gs[1, :])
+        for ax in (ax1, ax2, ax3):
             style_axes(ax)
 
         # 1. force per metre along the tether (+ bearing)
@@ -817,24 +1086,7 @@ class ForcesTab(QtWidgets.QWidget):
         ax3.set_ylabel("total force (N)")
         ax3.set_title("Total force over the orbit (this bias)")
 
-        # 4. heatmap of total force over orbit time x bias
-        n_t, n_v = len(r.t_min), len(r.V_bias)
-        dt = r.p.step_s / 60.0
-        dv = (r.V_bias[-1] - r.V_bias[0]) / (n_v - 1) if n_v > 1 else 1.0
-        extent = [r.t_min[0] - dt / 2, r.t_min[-1] + dt / 2,
-                  r.V_bias[0] - dv / 2, r.V_bias[-1] + dv / 2]
-        peak = np.nanmax(np.abs(r.F_signed)) if np.isfinite(r.F_signed).any() else 1.0
-        peak = peak if peak > 0 else 1.0
-        im = ax4.imshow(r.F_signed.T, origin="lower", aspect="auto", extent=extent,
-                        cmap="RdBu_r", vmin=-peak, vmax=peak)
-        ax4.axvline(r.t_min[i], color=ORANGE, lw=0.8)
-        ax4.axhline(r.V_bias[j], color=ORANGE, lw=0.8)
-        ax4.set_xlabel("time (min)")
-        ax4.set_ylabel("V_bias (V)")
-        ax4.set_title("Total force map (N)")
-        ax4.grid(False)
-        cb = self.fig.colorbar(im, ax=ax4)
-        cb.ax.tick_params(colors=MUTED, labelsize=8)
+        n_t = len(r.t_min)
 
         Ft, Fb, Fs = r.F_total[i, j], r.F_bearing[i, j], r.F_signed[i, j]
         self.readout.setText(
@@ -878,6 +1130,7 @@ class AnimationTab(QtWidgets.QWidget):
         self.k = 0
         self.t_play = 0.0
         self.speed = 0.25
+        self.uname = "m"
         self.fig = make_figure()
         self.canvas = FigureCanvas(self.fig)
         self.readout = QtWidgets.QLabel("")
@@ -981,22 +1234,41 @@ class AnimationTab(QtWidgets.QWidget):
         self.k = k
         sc = self.scale
         yk = v.y[k, self.di] * sc
-        ya, yl = yk * v.ca, yk * v.cl                    # in-plane, out-of-plane (left of travel)
+        ya, yl = yk * v.ca, yk * v.cl                    # x (along-track), y (cross-track, + left)
         z = self.z_disp
         lim = self.lim
         self.line3d.set_data_3d(ya, yl, z)
-        self.shadow_a.set_data_3d(ya, np.full_like(ya, lim), z)       # in-plane projection (back wall)
-        self.shadow_c.set_data_3d(np.full_like(yl, -lim), yl, z)      # out-of-plane projection (side wall)
+        self.shadow_a.set_data_3d(ya, np.full_like(ya, lim), z)       # x projection (back wall)
+        self.shadow_c.set_data_3d(np.full_like(yl, -lim), yl, z)      # y projection (side wall)
         e = float(v.y[k, -1]) * sc
         self.endm3d.set_data_3d([e * v.ca], [e * v.cl], [-v.L])
         self.line_top.set_data(ya, yl)
         for dot, idx in zip(self.dots_top, self.idx_q):
             q = float(v.y[k, idx]) * sc
             dot.set_data([q * v.ca], [q * v.cl])
+
+        # force arrow: flips direction (and colour) with the sign of the driving current
+        d = float(v.drive_end[k])
+        sgn = 1.0 if d >= 0 else -1.0
+        col = GREEN if sgn > 0 else RED
+        arr = 0.6 * lim * sgn
+        self.force_top.set_data([0, arr * v.ca], [0, arr * v.cl])
+        self.force_top.set_color(col)
+        self.force3d.set_data_3d([e * v.ca, e * v.ca + arr * v.ca],
+                                 [e * v.cl, e * v.cl + arr * v.cl], [-v.L, -v.L])
+        self.force3d.set_color(col)
+
         self.cur_y.set_xdata([v.t[k]])
         self.dot_v.set_data([v.t[k]], [v.V[k]])
         self.cur_v.set_xdata([v.t[k]])
-        self.time_txt.set_text(f"t = {v.t[k]:.3f} s\nV_bias = {v.V[k]:+.1f} V")
+        self.dot_i.set_data([v.t[k]], [v.I_end[k] * 1e3])
+        fx, fy = sgn * v.ca, sgn * v.cl
+        self.time_txt.set_text(
+            f"t = {v.t[k]:.3f} s\nV_bias = {v.V[k]:+.1f} V\n"
+            f"I_end = {v.I_end[k] * 1e3:+.2f} mA\n"
+            f"force: {'forward' if fx >= 0 else 'backward'} {abs(fx):.2f}, "
+            f"{'left' if fy >= 0 else 'right'} {abs(fy):.2f}\n"
+            f"end mass: x = {e * v.ca:+.3g}, y = {e * v.cl:+.3g} {self.uname}")
         if not from_scrub:
             self.scrub.blockSignals(True)
             self.scrub.setValue(k)
@@ -1010,6 +1282,7 @@ class AnimationTab(QtWidgets.QWidget):
         self.k, self.t_play = 0, 0.0
         self.set_speed(max(0.02, float(v.t[-1]) / 30.0))        # about 30 s of playback
         self.scale, uname = pick_unit(v.y_max if v.y_max > 0 else 1e-12)
+        self.uname = uname
         sc = self.scale
         lim = 1.15 * max(v.y_max, 1e-15) * sc
         self.lim = lim
@@ -1028,11 +1301,20 @@ class AnimationTab(QtWidgets.QWidget):
         a3.set_zlim(-v.L, 0)
         a3.set_box_aspect((1, 1, 1.9))
         a3.view_init(elev=16, azim=-58)
-        a3.zaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda val, _: f"{-val:g}"))
-        a3.set_xlabel(f"in-plane ({uname})", fontsize=8, labelpad=2)
-        a3.set_ylabel(f"out-of-plane, + left ({uname})", fontsize=8, labelpad=2)
-        a3.set_zlabel("position along tether s (m), down = Earth", fontsize=8, labelpad=2)
+        a3.set_xlabel(f"x: along-track, + = direction of travel ({uname})", fontsize=8, labelpad=4)
+        a3.set_ylabel(f"y: cross-track, + = left of travel ({uname})", fontsize=8, labelpad=4)
+        a3.set_zlabel("z: up, away from Earth (m; 0 = satellite)", fontsize=8, labelpad=2)
         a3.set_title("Tether in 3D (horizontal scale exaggerated; drag to rotate)", color=TEXT, fontsize=10)
+
+        # axis triad at the satellite, labelled with the direction convention
+        la, lz = 0.9 * lim, 0.15 * v.L
+        for d, col in (((la, 0, 0), ACCENT), ((0, la, 0), ORANGE), ((0, 0, lz), GREEN)):
+            a3.quiver(0, 0, 0, *d, color=col, arrow_length_ratio=0.15, lw=1.6)
+        a3.text(la * 1.1, 0, 0, "+x travel", color=ACCENT, fontsize=8)
+        a3.text(0, la * 1.1, 0, "+y left", color=ORANGE, fontsize=8)
+        a3.text(0, 0, lz * 1.15, "+z up", color=GREEN, fontsize=8)
+        a3.text(0, 0, -v.L * 1.04, "Earth below", color=MUTED, fontsize=8, ha="center")
+
         a3.plot([0, 0], [0, 0], [0, -v.L], color=MUTED, lw=0.8, ls="--")                     # undeflected tether
         a3.plot([0], [0], [0], "s", color=GREEN, ms=10)                                       # satellite
         self.line3d, = a3.plot(np.zeros_like(self.z_disp), np.zeros_like(self.z_disp), self.z_disp,
@@ -1042,6 +1324,7 @@ class AnimationTab(QtWidgets.QWidget):
         self.shadow_c, = a3.plot(np.full_like(self.z_disp, -lim), np.zeros_like(self.z_disp), self.z_disp,
                                  color=ORANGE, lw=1.2)
         self.endm3d, = a3.plot([0], [0], [-v.L], "o", color=RED, ms=8)
+        self.force3d, = a3.plot([0, 0], [0, 0], [-v.L, -v.L], color=GREEN, lw=3)             # force arrow at end mass
 
         # ---- top-down view ----
         at = self.fig.add_subplot(gs[0, 1])
@@ -1052,41 +1335,58 @@ class AnimationTab(QtWidgets.QWidget):
         at.axhline(0, color=MUTED, lw=0.6)
         at.axvline(0, color=MUTED, lw=0.6)
         ax_dir = np.array([v.ca, v.cl]) * lim
-        at.plot([-ax_dir[0], ax_dir[0]], [-ax_dir[1], ax_dir[1]], color=GRID, lw=1.2, ls="--")
-        at.annotate("travel", (lim * 0.97, 0), xytext=(-4, 6), textcoords="offset points", ha="right",
-                    color=MUTED, fontsize=7)
+        at.plot([-ax_dir[0], ax_dir[0]], [-ax_dir[1], ax_dir[1]], color=GRID, lw=1.2, ls="--")   # force axis
+        at.annotate("", xy=(0.9 * lim, 0), xytext=(0, 0),
+                    arrowprops=dict(arrowstyle="->", color=ACCENT, lw=1.5))
+        at.annotate("+x travel", (0.9 * lim, 0), xytext=(-4, 6), textcoords="offset points",
+                    ha="right", color=ACCENT, fontsize=8)
+        at.annotate("", xy=(0, 0.9 * lim), xytext=(0, 0),
+                    arrowprops=dict(arrowstyle="->", color=ORANGE, lw=1.5))
+        at.annotate("+y left", (0, 0.9 * lim), xytext=(6, -2), textcoords="offset points",
+                    color=ORANGE, fontsize=8)
+        at.text(0.97, 0.03, "z: out of page = up,\naway from Earth", transform=at.transAxes,
+                ha="right", va="bottom", color=GREEN, fontsize=7)
         self.line_top, = at.plot([0], [0], color="white", lw=1.4)
+        self.force_top, = at.plot([0, 0], [0, 0], color=GREEN, lw=3, marker="o", markevery=[1], ms=6)
         cols = (ACCENT, GREEN, ORANGE, RED)
         self.dots_top = [at.plot([0], [0], "o", color=c, ms=5 if i < 3 else 7)[0] for i, c in enumerate(cols)]
-        self.time_txt = at.text(0.03, 0.97, "", transform=at.transAxes, va="top", color=TEXT, fontsize=9)
-        at.set_xlabel(f"in-plane ({uname})", fontsize=8)
-        at.set_ylabel(f"out-of-plane ({uname})", fontsize=8)
-        at.set_title("Looking down the tether", color=TEXT, fontsize=10)
+        self.time_txt = at.text(0.03, 0.97, "", transform=at.transAxes, va="top", color=TEXT, fontsize=8)
+        at.set_xlabel(f"x: along-track ({uname})", fontsize=8)
+        at.set_ylabel(f"y: cross-track, + left ({uname})", fontsize=8)
+        at.set_title("Looking down the tether from above (z toward you)", color=TEXT, fontsize=10)
 
         # ---- displacement over time ----
         ay = self.fig.add_subplot(gs[1, 1])
         style_axes(ay)
         q = self.idx_q[2]
-        ay.plot(v.t, v.y[:, q] * sc * v.ca, color=ACCENT, lw=0.9, label="in-plane")
-        ay.plot(v.t, v.y[:, q] * sc * v.cl, color=ORANGE, lw=0.9, label="out-of-plane")
+        ay.plot(v.t, v.y[:, q] * sc * v.ca, color=ACCENT, lw=0.9, label="x (along-track)")
+        ay.plot(v.t, v.y[:, q] * sc * v.cl, color=ORANGE, lw=0.9, label="y (cross-track, + left)")
         self.cur_y = ay.axvline(v.t[0], color="white", lw=0.8)
         ay.set_ylabel(f"displacement ({uname})", fontsize=8)
         ay.set_title(f"At s = {0.75 * v.L:g} m", color=TEXT, fontsize=10)
         ay.legend(fontsize=7, ncol=2, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
-        # ---- bias ----
+        # ---- bias and end current ----
         av = self.fig.add_subplot(gs[2, 1])
         style_axes(av)
         av.plot(v.t, v.V, color=GREEN, lw=1)
         self.dot_v, = av.plot([v.t[0]], [v.V[0]], "o", color=ORANGE)
         self.cur_v = av.axvline(v.t[0], color="white", lw=0.8)
         av.set_xlabel("time (s)", fontsize=8)
-        av.set_ylabel("V_bias (V)", fontsize=8)
-        av.set_title(f"Bias: {v.waveform}, one full sweep per {1.0 / v.f_mod:g} s", color=TEXT, fontsize=10)
+        av.set_ylabel("V_bias (V)", fontsize=8, color=GREEN)
+        av.set_title(f"Bias (green) and end current (red), {v.waveform}, sweep per {1.0 / v.f_mod:g} s",
+                     color=TEXT, fontsize=9)
+        avi = av.twinx()
+        avi.plot(v.t, v.I_end * 1e3, color=RED, lw=1)
+        avi.axhline(0, color=GRID, lw=0.6)
+        avi.set_ylabel("I_end (mA)", fontsize=8, color=RED)
+        avi.tick_params(colors=MUTED, labelsize=8)
+        self.dot_i, = avi.plot([v.t[0]], [v.I_end[0] * 1e3], "o", color=RED)
 
         self.animated = [(a3, self.line3d), (a3, self.shadow_a), (a3, self.shadow_c), (a3, self.endm3d),
-                         (at, self.line_top), (at, self.time_txt), (ay, self.cur_y),
-                         (av, self.dot_v), (av, self.cur_v)] + [(at, d) for d in self.dots_top]
+                         (a3, self.force3d), (at, self.line_top), (at, self.time_txt), (at, self.force_top),
+                         (ay, self.cur_y), (av, self.dot_v), (av, self.cur_v), (avi, self.dot_i)
+                         ] + [(at, d) for d in self.dots_top]
         for _, art in self.animated:
             art.set_animated(True)
         self.scrub.blockSignals(True)
@@ -1098,23 +1398,21 @@ class AnimationTab(QtWidgets.QWidget):
         self.readout.setText(
             f"Orbit point {v.orbit_point}  |  force bearing {v.ref_bearing:.1f} deg, travel bearing {v.v_bearing:.1f} deg "
             f"-> force is {abs(v.delta):.0f} deg {'clockwise' if v.delta >= 0 else 'anticlockwise'} of the travel direction: "
-            f"in-plane x{abs(v.ca):.2f}, out-of-plane x{abs(v.cl):.2f} of the amplitude\n"
+            f"x (along-track) x{abs(v.ca):.2f}, y (cross-track) x{abs(v.cl):.2f} of the amplitude\n"
             f"T = {v.T:.3g} N, wave speed {v.c0:.3g} m/s, f1 = {v.f1:.3g} Hz  |  drive = harmonic {v.n_harm:.1f} ({near})  |  "
             f"peak displacement = {v.y_max * sc:.3g} {uname} "
-            f"(in-plane {v.y_max * sc * abs(v.ca):.3g}, out-of-plane {v.y_max * sc * abs(v.cl):.3g})\n"
+            f"(x along-track {v.y_max * sc * abs(v.ca):.3g}, y cross-track {v.y_max * sc * abs(v.cl):.3g})\n"
             + ("Oscillating part of the force only (the mean force, which drives the slow drift / libration, is removed; "
                "'set mean_force yes' includes it)." if v.mean_removed else
-               "Mean force included: the tether drifts as well as vibrates."))
+               "Mean force included: the tether drifts as well as vibrates.")
+            + "\nForce arrow: green = positive drive current, red = negative (flips 180 deg with the current).")
         self.show_frame(0)
         self.play()
 
 
 # ----------------------------------------------------------------------------
-# I-V curves: the sweep at each orbit point, and the plasma recovered from it
+# I-V curves: the sweep at each orbit point
 # ----------------------------------------------------------------------------
-PURPLE = "#c58cff"
-
-
 def export_iv_curves(r, points=None, out_dir=IV_EXPORT_DIR):
     """Write the I-V curves to CSV: one file per orbit point holding only the applied bias and the
     resulting endpoint current (before the preamp model). points = None exports every orbit point
@@ -1140,31 +1438,9 @@ def export_iv_curves(r, points=None, out_dir=IV_EXPORT_DIR):
     return paths
 
 
-def iv_summary_rows(r, i):
-    """(parameter, from IV curve, actual, error text, |error|) at orbit point i. 'Actual' is the
-    IRI plasma the simulation fed to the current model, so the error is the analysis error."""
-    iv, env = r.iv, r.env
-    ne_t, Te_t = env["ne"][i], env["Te"][i]
-    rows = []
-
-    def add(name, derived, actual, fmt):
-        if np.isfinite(derived) and np.isfinite(actual) and actual != 0:
-            err = (derived - actual) / actual
-            rows.append((name, format(derived, fmt), format(actual, fmt), f"{100 * err:+.1f} %", abs(err)))
-        else:
-            rows.append((name, "not found", format(actual, fmt) if np.isfinite(actual) else "-", "-", np.nan))
-
-    add("Electron density, electron-saturation fit (m^-3)", iv["ne_esat"][i], ne_t, ".3e")
-    add("Density, ion-branch fit (m^-3)", iv["ni_isat"][i], ne_t, ".3e")
-    add("Electron temperature (K)", iv["Te_K"][i], Te_t, ".0f")
-    add("Electron temperature (eV)", iv["Te_eV"][i], Te_t / K_PER_EV, ".3f")
-    return rows
-
-
 def iv_position_rows(r, i):
     e = r.env
     V = r.V_bias
-    nv = r.iv["n_valid"][i]
     return [
         ("Orbit point", f"{i + 1} / {len(r.t_min)}"),
         ("Time (UTC)", f"{r.times[i]:%Y-%m-%d %H:%M:%S}"),
@@ -1175,24 +1451,11 @@ def iv_position_rows(r, i):
         ("Motional EMF (V)", f"{e['V_emf'][i]:.3f}"),
         ("|B| (nT)", f"{e['Bmag'][i]:.0f}"),
         ("Bias sweep", f"{V[0]:+g} to {V[-1]:+g} V, {len(V)} points"),
-        ("Unclipped points used", "-" if not np.isfinite(nv) else f"{int(nv)} of {len(V)}"),
-        ("Analysis status", r.iv_status[i]),
     ]
 
 
-def iv_fit_stats(r):
-    """{key: (points with a fit, median |error| in %)} for the density and temperature fits."""
-    out = {}
-    for key, true in (("ne_esat", r.env["ne"]), ("ni_isat", r.env["ne"]), ("Te_K", r.env["Te"])):
-        d = r.iv[key]
-        ok = np.isfinite(d) & np.isfinite(true) & (true != 0)
-        err = np.abs(d[ok] - true[ok]) / true[ok]
-        out[key] = (int(ok.sum()), float(np.median(err) * 100.0) if ok.any() else np.nan)
-    return out
-
-
 def draw_iv_figure(fig, r, i, j):
-    """Selected sweep, all sweeps, and derived-vs-actual density and temperature over the orbit."""
+    """The selected sweep, and every sweep over the orbit coloured by time."""
     fig.clear()
     V = r.V_bias
     n = len(r.t_min)
@@ -1200,8 +1463,7 @@ def draw_iv_figure(fig, r, i, j):
     I_mA, Iend_mA = r.iv_I * 1e3, r.iv_Iend * 1e3
     lo, hi = (x * 1e3 for x in r.iv_limits)
     tol = SAT_TOL * (hi - lo)
-    iv = r.iv
-    gs = fig.add_gridspec(2, 2, width_ratios=[1.2, 1])
+    gs = fig.add_gridspec(2, 1)
 
     # ---- selected sweep ----
     ax = fig.add_subplot(gs[0, 0])
@@ -1211,13 +1473,10 @@ def draw_iv_figure(fig, r, i, j):
         valid = (row > lo + tol) & (row < hi - tol)
         ax.plot(V, Iend_mA[i], ":", color=MUTED, lw=1.2, label="model current at tether end (before preamp)")
         ax.plot(V, row, "-", color=GRID, lw=1.2)
-        ax.plot(V[valid], row[valid], "o", color=ACCENT, ms=4, label="measured, used in the fit")
+        ax.plot(V[valid], row[valid], "o", color=ACCENT, ms=4, label="measured")
         if (~valid).any():
-            ax.plot(V[~valid], row[~valid], "x", color=RED, ms=6, label="clipped at preamp limit, ignored")
+            ax.plot(V[~valid], row[~valid], "x", color=RED, ms=6, label="clipped at preamp limit")
         ax.plot(V[j], row[j], "o", mfc="none", mec=ORANGE, ms=11, mew=1.6, label="selected bias (slider)")
-        for key, col, lab in (("V_float", GREEN, "V_float from fit"), ("V_plasma", PURPLE, "V_plasma from fit")):
-            if np.isfinite(iv[key][i]):
-                ax.axvline(iv[key][i], color=col, ls="--", lw=1, label=f"{lab} = {iv[key][i]:+.1f} V")
         ax.axhline(0, color=GRID, lw=0.8)
         ax.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, loc="upper left")
     else:
@@ -1253,36 +1512,9 @@ def draw_iv_figure(fig, r, i, j):
     ax2.set_ylabel("measured current (mA)")
     ax2.set_title(f"All {int(good.sum())} sweeps", fontsize=10)
 
-    # ---- density: derived vs actual ----
-    ax3 = fig.add_subplot(gs[0, 1])
-    style_axes(ax3)
-    ax3.semilogy(t, r.env["ne"], color=TEXT, lw=1.4, label="actual (IRI, used by the sim)")
-    for key, mk, col, lab in (("ne_esat", "o", ACCENT, "from IV, e-saturation fit"),
-                              ("ni_isat", "^", ORANGE, "from IV, ion-branch fit")):
-        ok = np.isfinite(iv[key])
-        ax3.semilogy(t[ok], iv[key][ok], mk, color=col, ms=3, alpha=0.8, ls="none", label=f"{lab} ({int(ok.sum())}/{n})")
-    ax3.axvline(t[i], color=ORANGE, lw=0.8)
-    ax3.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-    ax3.set_ylabel("plasma density (m^-3)")
-    ax3.set_title("Density: derived vs actual", fontsize=10)
-    ax3.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
-
-    # ---- temperature: derived vs actual ----
-    ax4 = fig.add_subplot(gs[1, 1])
-    style_axes(ax4)
-    ax4.plot(t, r.env["Te"], color=TEXT, lw=1.4, label="actual (IRI, used by the sim)")
-    ok = np.isfinite(iv["Te_K"])
-    ax4.plot(t[ok], iv["Te_K"][ok], "o", color=GREEN, ms=3, alpha=0.8, ls="none", label=f"from IV fit ({int(ok.sum())}/{n})")
-    ax4.axvline(t[i], color=ORANGE, lw=0.8)
-    ax4.set_xlabel("time (min)")
-    ax4.set_ylabel("electron temperature (K)")
-    ax4.set_title("Temperature: derived vs actual", fontsize=10)
-    ax4.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
-
 
 class IVTab(QtWidgets.QWidget):
-    """Position data and the I-V sweep at the selected orbit point, with the plasma density and
-    temperature recovered from it set against the values the simulation actually used."""
+    """The I-V sweep at the selected orbit point, all sweeps over the orbit, and the position data."""
 
     def __init__(self, win):
         super().__init__()
@@ -1302,37 +1534,21 @@ class IVTab(QtWidgets.QWidget):
         bar.addWidget(NavToolbar(self.canvas, self), 1)
         self.pos_table = QtWidgets.QTableWidget(0, 2)
         self.pos_table.setHorizontalHeaderLabels(["Position / sweep", "Value"])
-        self.cmp_table = QtWidgets.QTableWidget(0, 4)
-        self.cmp_table.setHorizontalHeaderLabels(["Parameter", "From IV curve", "Actual (model)", "Error"])
-        for tbl in (self.pos_table, self.cmp_table):
-            tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-            tbl.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.pos_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.pos_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         self.pos_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
-        self.cmp_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
-        self.note = QtWidgets.QLabel(
-            "Actual = the IRI density and temperature the simulation fed to the current model. From IV curve = "
-            "what the analysis in Tether_Data_Sim.py recovers from the measured current (clamped by the preamp "
-            "model only if PREAMP_CLIPPING is True), using the electron-saturation and ion-branch fits and the retardation-region slope.")
-        self.note.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
-        self.note.setWordWrap(True)
-        bottom = QtWidgets.QSplitter()
-        bottom.addWidget(self.pos_table)
-        bottom.addWidget(self.cmp_table)
-        bottom.setSizes([320, 680])
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         split.addWidget(self.canvas)
-        split.addWidget(bottom)
+        split.addWidget(self.pos_table)
         split.setSizes([560, 230])
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(self.readout)
         lay.addLayout(bar)
         lay.addWidget(split, 1)
-        lay.addWidget(self.note)
 
     def draw(self):
         r = self.win.results
         self.pos_table.setRowCount(0)
-        self.cmp_table.setRowCount(0)
         if r is None or not hasattr(r, "iv_I"):
             self.fig.clear()
             self.fig.text(0.5, 0.5, "No results yet.\nPress Run (or type 'run').", ha="center", va="center",
@@ -1352,25 +1568,209 @@ class IVTab(QtWidgets.QWidget):
             it.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
             self.pos_table.setItem(k, 1, it)
 
-        crows = iv_summary_rows(r, i)
-        self.cmp_table.setRowCount(len(crows))
-        for k, (name, derived, actual, err, abs_err) in enumerate(crows):
-            self.cmp_table.setItem(k, 0, QtWidgets.QTableWidgetItem(name))
-            for c, text in enumerate((derived, actual, err), start=1):
-                it = QtWidgets.QTableWidgetItem(text)
-                it.setTextAlignment(QtCore.Qt.AlignCenter)
-                if c == 3 and np.isfinite(abs_err):
-                    col = GREEN if abs_err < 0.10 else (ORANGE if abs_err < 0.30 else RED)
-                    it.setForeground(QtGui.QBrush(QtGui.QColor(col)))
-                self.cmp_table.setItem(k, c, it)
-
         e = r.env
-        ne_row, te_row = crows[0], crows[2]
         self.readout.setText(
             f"Orbit point {i + 1}/{len(r.t_min)}  |  {r.times[i]:%Y-%m-%d %H:%M:%S} UTC  |  "
-            f"lat {e['lat'][i]:.2f}, lon {e['lon'][i]:.2f}, altitude {e['alt_km'][i]:.1f} km\n"
-            f"ne: IV {ne_row[1]} vs actual {ne_row[2]} m^-3 ({ne_row[3]})  |  "
-            f"Te: IV {te_row[1]} vs actual {te_row[2]} K ({te_row[3]})  |  status: {r.iv_status[i]}")
+            f"lat {e['lat'][i]:.2f}, lon {e['lon'][i]:.2f}, altitude {e['alt_km'][i]:.1f} km  |  "
+            f"V_bias = {r.V_bias[j]:+.2f} V")
+
+
+class CurrentProfileTab(QtWidgets.QWidget):
+    """The current along the tether that the force model uses, at the selected orbit point and bias."""
+    COLS = ["Point", "s (m)", "Current used (A)", "Force per metre (N/m)"]
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.cache = None                      # (results id, orbit point) -> sweep of profiles
+        self.fig = make_figure()
+        self.canvas = FigureCanvas(self.fig)
+        self.readout = QtWidgets.QLabel("")
+        self.readout.setObjectName("readout")
+        self.readout.setWordWrap(True)
+        self.table = QtWidgets.QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.note = QtWidgets.QLabel(
+            "The force at each point is |current| x B_perp (the field component perpendicular to the tether), so "
+            "the force profile has the shape of this current. The model's current is zero at s = 0 and builds up "
+            "to the endpoint current at s = L. Positive = the direction the motional EMF drives current.")
+        self.note.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
+        self.note.setWordWrap(True)
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        split.addWidget(self.canvas)
+        split.addWidget(self.table)
+        split.setSizes([520, 220])
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(self.readout)
+        lay.addWidget(NavToolbar(self.canvas, self))
+        lay.addWidget(split, 1)
+        lay.addWidget(self.note)
+
+    def sweep(self, r, i):
+        key = (id(r), i)
+        if self.cache is None or self.cache[0] != key:
+            self.cache = (key, tether_current_profiles(r, i))
+        return self.cache[1]
+
+    def draw(self):
+        r = self.win.results
+        self.fig.clear()
+        self.table.setRowCount(0)
+        if r is None:
+            self.readout.setText("")
+            self.fig.text(0.5, 0.5, "No results yet.\nPress Run (or type 'run').", ha="center", va="center",
+                          color=MUTED, fontsize=13)
+            self.canvas.draw_idle()
+            return
+        i, j = self.win.selector.values()
+        data = self.sweep(r, i)
+        if data is None:
+            self.readout.setText("")
+            self.fig.text(0.5, 0.5, "No current at this orbit point\n(zero motional EMF).", ha="center",
+                          va="center", color=MUTED, fontsize=13)
+            self.canvas.draw_idle()
+            return
+        s, I, I_end = data
+        V = r.V_bias
+        Vb = V[j]
+        mA = 1e3
+        L = r.p.length
+        I_pts = np.interp(r.s, s, I[j])                   # what lorentz_force interpolates onto the force points
+        model = ("current profile from oml_tether_current" if ATTENUATE_CURRENT
+                 else "uniform current equal to the endpoint current (ATTENUATE_CURRENT = False)")
+
+        ax1 = self.fig.add_subplot(1, 2, 1)
+        ax2 = self.fig.add_subplot(1, 2, 2)
+        for ax in (ax1, ax2):
+            style_axes(ax)
+
+        # ---- current along the tether at the selected bias ----
+        ax1.plot(s, I[j] * mA, "-", color=ACCENT, lw=1.8, label="current along the tether")
+        ax1.plot(r.s, I_pts * mA, "o", color=ORANGE, ms=5, label=f"at the {len(r.s)} force points")
+        ax1.plot([s[-1]], [I_end[j] * mA], "s", color=GREEN, ms=7, label="endpoint current")
+        ax1.axhline(0, color=GRID, lw=0.8)
+        ax1.set_xlabel("position along tether s (m)")
+        ax1.set_ylabel("current (mA)")
+        ax1.set_title(f"Current along the tether, V_bias = {Vb:+.1f} V", fontsize=10)
+        ax1.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, loc="best")
+
+        # ---- current against bias at three positions ----
+        for frac, col in ((0.0, MUTED), (0.5, GREEN), (1.0, ACCENT)):
+            k = int(round(frac * (len(s) - 1)))
+            ax2.plot(V, I[:, k] * mA, color=col, lw=1.4, label=f"s = {s[k]:.3g} m")
+        ax2.axvline(Vb, color=ORANGE, lw=0.8)
+        ax2.axhline(0, color=GRID, lw=0.8)
+        ax2.set_xlabel("V_bias (V)")
+        ax2.set_ylabel("current (mA)")
+        ax2.set_title("Current against bias at the ends and middle", fontsize=10)
+        ax2.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+
+        self.canvas.draw_idle()
+
+        # ---- table: the currents the force model used ----
+        self.table.setRowCount(len(r.s))
+        for k in range(len(r.s)):
+            vals = [f"P{k + 1}", f"{r.s[k]:.2f}", f"{I_pts[k]:+.4e}", f"{r.f_mag[i, j, k]:.4e}"]
+            for c, text in enumerate(vals):
+                item = QtWidgets.QTableWidgetItem(text)
+                item.setTextAlignment(QtCore.Qt.AlignCenter)
+                self.table.setItem(k, c, item)
+
+        self.readout.setText(
+            f"Orbit point {i + 1}/{len(r.t_min)}  |  {r.times[i]:%Y-%m-%d %H:%M:%S}  |  V_bias = {Vb:+.2f} V  |  "
+            f"motional EMF = {r.env['V_emf'][i]:+.3f} V\n"
+            f"Model: {model}\n"
+            f"Current at s = 0: {I[j, 0]:+.3e} A   at s = L ({L:g} m): {I[j, -1]:+.3e} A   endpoint: {I_end[j]:+.3e} A   "
+            f"peak |current|: {np.max(np.abs(I[j])):.3e} A")
+
+
+class AdcsTorqueTab(QtWidgets.QWidget):
+    """The restoring torque the ADCS must supply to hold the tether against the Lorentz force."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.cache = None
+        self.fig = make_figure()
+        self.canvas = FigureCanvas(self.fig)
+        self.readout = QtWidgets.QLabel("")
+        self.readout.setObjectName("readout")
+        self.readout.setWordWrap(True)
+        self.note = QtWidgets.QLabel(
+            "The tether is treated as hanging on the local vertical, hinged at the satellite. The Lorentz force on it "
+            "is horizontal, so its moment about the satellite's centre of mass is M = integral d(s) q(s) ds (d = distance "
+            "from the centre of mass, q = force per metre). The ADCS torque that cancels it is -M, split into roll and "
+            "pitch (no yaw). q(s) is rebuilt as a cubic spline through the force points, so more force points = more accuracy.")
+        self.note.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
+        self.note.setWordWrap(True)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(self.readout)
+        lay.addWidget(NavToolbar(self.canvas, self))
+        lay.addWidget(self.canvas, 1)
+        lay.addWidget(self.note)
+
+    def torque(self, r):
+        end = TETHER_SATELLITE_END
+        key = (id(r), self.win.params.attach_offset, end)
+        if self.cache is None or self.cache[0] != key:
+            self.cache = (key, adcs_restoring_torque(r, self.win.params.attach_offset, end))
+        return self.cache[1]
+
+    def draw(self):
+        r = self.win.results
+        self.fig.clear()
+        if r is None:
+            self.readout.setText("")
+            self.fig.text(0.5, 0.5, "No results yet.\nPress Run (or type 'run').", ha="center", va="center",
+                          color=MUTED, fontsize=13)
+            self.canvas.draw_idle()
+            return
+        i, j = self.win.selector.values()
+        T = self.torque(r)
+        mN = 1e3                                          # N m -> mN m
+        V, t = r.V_bias, r.t_min
+        gs = self.fig.add_gridspec(2, 2)
+        ax1 = self.fig.add_subplot(gs[0, 0])
+        ax2 = self.fig.add_subplot(gs[0, 1])
+        ax4 = self.fig.add_subplot(gs[1, :])
+        for ax in (ax1, ax2, ax4):
+            style_axes(ax)
+
+        # ---- against bias at the selected orbit point ----
+        ax1.plot(V, T.roll[i] * mN, color=ACCENT, label="roll (along-track)")
+        ax1.plot(V, T.pitch[i] * mN, color=GREEN, label="pitch (cross-track)")
+        ax1.plot(V, T.mag[i] * mN, color=MUTED, ls="--", lw=1.0, label="magnitude")
+        ax1.axvline(V[j], color=ORANGE, lw=0.8)
+        ax1.axhline(0, color=GRID, lw=0.8)
+        ax1.set_xlabel("V_bias (V)")
+        ax1.set_ylabel("ADCS restoring torque (mN m)")
+        ax1.set_title(f"Torque against bias, orbit point {i + 1}", fontsize=10)
+        ax1.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+
+        # ---- against time at the selected bias ----
+        ax2.plot(t, T.roll[:, j] * mN, color=ACCENT, label="roll")
+        ax2.plot(t, T.pitch[:, j] * mN, color=GREEN, label="pitch")
+        ax2.axvline(t[i], color=ORANGE, lw=0.8)
+        ax2.axhline(0, color=GRID, lw=0.8)
+        ax2.set_xlabel("time (min)")
+        ax2.set_ylabel("ADCS restoring torque (mN m)")
+        ax2.set_title(f"Torque over the orbit, V_bias = {V[j]:+.1f} V", fontsize=10)
+        ax2.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+
+        # ---- what each force point contributes ----
+        q = T.q[i, j]
+        ax4.bar(r.s, T.w_mom * q * mN, width=0.8 * r.p.length / len(r.s), color=ACCENT, label="spline weights (used)")
+        ax4.plot(r.s, T.w_mid * q * mN, "o", color=ORANGE, ms=4, label="simple midpoint rule")
+        ax4.axhline(0, color=GRID, lw=0.8)
+        ax4.set_xlabel("position along tether s (m)")
+        ax4.set_ylabel("moment contribution (mN m)")
+        ax4.set_title(f"Contribution of each force point to M (sum = {T.M[i, j] * mN:+.3g} mN m)", fontsize=10)
+        ax4.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+
+        self.readout.setText("\n".join(adcs_summary_lines(r, T, i, j)))
+        self.canvas.draw_idle()
 
 
 class PositionsTab(QtWidgets.QWidget):
@@ -1550,7 +1950,9 @@ Commands
   set <name> <value>    change one input, e.g.  set length 250
   props                 gravity-gradient tension and natural frequencies
   run                   run the simulation (can take a while)
-  iv                    open the IV curves tab and print derived vs actual density / temperature
+  profile               show the current along the tether used for the force model (selected point and bias)
+  torque                show the ADCS restoring torque needed to hold the tether on the vertical (selected point and bias)
+  iv                    open the IV curves tab and print the position data for the selected point
   ivexport [selected]   write the IV curves (applied bias and endpoint current only) to CSV,
                         one file per orbit point in data_handling_tether/iv_curves
                         (or just the selected orbit point)
@@ -1559,16 +1961,24 @@ Commands
   point <n>             select orbit point n          (or use the sliders)
   bias <V>              select the bias nearest to V volts
   table                 force table for the selected point and bias
-  summary               headline results for the whole run
+  summary               headline results for the whole run, including the mean force per metre at the
+                        end-mass end of the tether for each bias (averaged over the orbit)
   export                write the force results to CSV
   clear / help / quit
 
 Input names
   length diameter sat_mass end_mass material density youngs
-  duration_h step_s vmin vmax vsteps points
+  duration_h step_s prop_s lookup_s vmin vmax vsteps points
+  (prop_s = orbit propagation step; if larger than step_s the orbit is propagated at prop_s and
+  interpolated onto the step_s grid, which makes small step_s values much cheaper.)
+  (lookup_s = seconds between IRI/WMM lookups; values in between are interpolated. Set it equal to
+  step_s for a lookup at every orbit point.)
   Animation inputs: damping (ratio), anim_sweeps (number of orbit steps to simulate),
   waveform (sawtooth/triangle/sine), mean_force (yes/no). One full bias sweep from vmin to
   vmax is applied during each orbit time step (step_s), so the sweep frequency is 1 / step_s.
+  Animation axes: x = along-track (+ = travel), y = cross-track (+ = left of travel), z = up.
+  The force arrow flips direction (green/red) with the sign of the driving current.
+  ADCS input: attach_offset (how far below the satellite centre of mass the tether is attached, m)
   (material: aluminium, copper, or other -> then set density and youngs)
 """
 
@@ -1591,10 +2001,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.positions = PositionsTab(self)
         self.environment = EnvironmentTab(self)
         self.iv = IVTab(self)
+        self.profile = CurrentProfileTab(self)
+        self.adcs = AdcsTorqueTab(self)
         self.animation = AnimationTab(self)
         self.vib_worker = None
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.addTab(self.forces, "Forces")
+        self.tabs.addTab(self.profile, "Current profile")
+        self.tabs.addTab(self.adcs, "ADCS torque")
         self.tabs.addTab(self.iv, "IV curves")
         self.tabs.addTab(self.animation, "Animation")
         self.tabs.addTab(self.positions, "Positions")
@@ -1663,7 +2077,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_stale()
 
     RUN_FIELDS = ("length", "diameter", "sat_mass", "end_mass", "material", "density", "youngs",
-                  "duration_h", "step_s", "vmin", "vmax", "vsteps", "points")
+                  "duration_h", "step_s", "prop_s", "lookup_s", "vmin", "vmax", "vsteps", "points")
 
     def update_stale(self):
         if self.results is None:
@@ -1723,6 +2137,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "props": lambda a: self.cmd_props(),
             "run": lambda a: self.cmd_run(),
             "iv": lambda a: self.cmd_iv(),
+            "profile": lambda a: self.cmd_profile(),
+            "torque": lambda a: self.cmd_torque(),
             "ivexport": self.cmd_ivexport,
             "animate": lambda a: self.cmd_animate(),
             "play": lambda a: self.animation.play(),
@@ -1876,9 +2292,12 @@ class MainWindow(QtWidgets.QMainWindow):
         unit_scale, uname = pick_unit(v.y_max if v.y_max > 0 else 1e-12)
         c.write("Vibration computed.", GREEN)
         c.write(f"  peak displacement = {v.y_max * unit_scale:.4g} {uname}  "
-                f"(in-plane {v.y_max * unit_scale * abs(v.ca):.4g}, out-of-plane {v.y_max * unit_scale * abs(v.cl):.4g})")
+                f"(x along-track {v.y_max * unit_scale * abs(v.ca):.4g}, y cross-track {v.y_max * unit_scale * abs(v.cl):.4g})")
         c.write(f"  force is {abs(v.delta):.0f} deg {'clockwise' if v.delta >= 0 else 'anticlockwise'} of the "
-                f"travel direction (in-plane x{abs(v.ca):.2f}, out-of-plane x{abs(v.cl):.2f} of the amplitude)")
+                f"travel direction (x x{abs(v.ca):.2f}, y x{abs(v.cl):.2f} of the amplitude)")
+        pos = float(np.mean(v.drive_end >= 0))
+        c.write(f"  driving current at the tether end is positive {100 * pos:.0f}% of the time "
+                f"and negative {100 * (1 - pos):.0f}% (mean current at the end {v.I_mean_end * 1e3:+.3g} mA)")
         c.write(f"  drive frequency = {v.f_mod:g} Hz = harmonic {v.n_harm:.2f} of f1 = {v.f1:.4g} Hz "
                 f"(nearest mode is {100 * v.off:.0f}% of f1 away)")
         c.write("  play / pause / speed <x> control playback, or use the controls under the animation.", MUTED)
@@ -1891,10 +2310,38 @@ class MainWindow(QtWidgets.QMainWindow):
         r = self.results
         i, _ = self.selector.values()
         c = self.console
-        c.write(f"I-V analysis at orbit point {i + 1} ({r.times[i]:%H:%M:%S}), status: {r.iv_status[i]}")
-        c.write(f"  {'parameter':<52}{'from IV':>14}{'actual':>14}{'error':>10}")
-        for name, derived, actual, err, _ in iv_summary_rows(r, i):
-            c.write(f"  {name:<52}{derived:>14}{actual:>14}{err:>10}")
+        c.write(f"I-V sweep at orbit point {i + 1} ({r.times[i]:%H:%M:%S})")
+        for name, val in iv_position_rows(r, i):
+            c.write(f"  {name:<22}{val}")
+
+    def cmd_profile(self):
+        """Print the current along the tether used for the force model, at the selected orbit point and bias."""
+        self.need_results()
+        self.tabs.setCurrentWidget(self.profile)
+        r = self.results
+        i, j = self.selector.values()
+        data = tether_current_profiles(r, i, r.V_bias[j])
+        if data is None:
+            raise ValueError("no current at this orbit point (zero motional EMF).")
+        s, I, I_end = data
+        I_pts = np.interp(r.s, s, I[0])
+        c = self.console
+        c.write(f"Current along the tether, orbit point {i + 1}, V_bias = {r.V_bias[j]:+.2f} V "
+                f"({'oml_tether_current profile' if ATTENUATE_CURRENT else 'uniform = endpoint current'})")
+        c.write(f"  {'pt':<4}{'s (m)':>9}{'current (A)':>16}{'force (N/m)':>16}")
+        for k in range(len(r.s)):
+            c.write(f"  P{k + 1:<3}{r.s[k]:>9.2f}{I_pts[k]:>16.4e}{r.f_mag[i, j, k]:>16.4e}")
+        c.write(f"  s = 0: {I[0, 0]:+.4e} A    s = L: {I[0, -1]:+.4e} A    endpoint: {I_end[0]:+.4e} A")
+
+    def cmd_torque(self):
+        """Print the ADCS restoring torque at the selected orbit point and bias."""
+        self.need_results()
+        self.tabs.setCurrentWidget(self.adcs)
+        r = self.results
+        i, j = self.selector.values()
+        T = self.adcs.torque(r)
+        for line in adcs_summary_lines(r, T, i, j):
+            self.console.write(line)
 
     def cmd_ivexport(self, args):
         """Write the IV curves (applied bias, endpoint current) to CSV. 'selected' = current orbit point only."""
@@ -1972,11 +2419,44 @@ class MainWindow(QtWidgets.QMainWindow):
         c.write(f"  peak force per metre = {np.nanmax(r.f_mag):.4e} N/m")
         c.write(f"  motional EMF range = {np.nanmin(r.env['V_emf']):+.3f} to {np.nanmax(r.env['V_emf']):+.3f} V")
         c.write(f"  electron density   = {np.nanmin(r.env['ne']):.2e} to {np.nanmax(r.env['ne']):.2e} m^-3")
-        st = iv_fit_stats(r)
-        n = len(r.t_min)
-        c.write(f"  IV-curve fits: ne (e-sat) at {st['ne_esat'][0]}/{n} points, median error {st['ne_esat'][1]:.1f} %; "
-                f"Te at {st['Te_K'][0]}/{n}, median error {st['Te_K'][1]:.1f} %  ('iv' for the detail)")
-        c.write("Use 'point <n>' / 'bias <V>' or the sliders to inspect, 'table' for the details.", MUTED)
+        fm = mean_force_per_metre(r)
+        fm_len = np.mean(fm, axis=1)                    # along the tether, per orbit point
+        good = np.isfinite(fm_len)
+        if good.any():
+            kp = int(np.nanargmax(np.abs(fm_len)))
+            sel, _ = self.selector.values()
+            c.write("  mean force per metre (averaged over the bias sweep, + = along the reference bearing):")
+            c.write(f"    whole run          = {np.nanmean(fm_len):+.4e} N/m   "
+                    f"(mean magnitude {np.nanmean(np.abs(fm_len)):.4e} N/m)")
+            c.write(f"    peak orbit point   = {fm_len[kp]:+.4e} N/m at orbit pt {kp + 1}")
+            if good[sel]:
+                c.write(f"    selected point {sel + 1:<5} = {fm_len[sel]:+.4e} N/m   "
+                        f"(s = {r.s[0]:.1f} m: {fm[sel, 0]:+.3e}, s = {r.s[-1]:.1f} m: {fm[sel, -1]:+.3e})")
+                c.write(f"    mean total force   = {fm_len[sel] * r.p.length:+.4e} N over {r.p.length:g} m")
+                data = tether_current_profiles(r, sel)
+                if data is not None:
+                    s_c, I_c, _ = data
+                    trapz = getattr(np, "trapezoid", None) or np.trapz
+                    I_bar = trapz(I_c, r.V_bias, axis=0) / (r.V_bias[-1] - r.V_bias[0])
+                    pt = r.cache.pts[sel]
+                    B_perp = np.hypot(_s(pt.Bn), _s(pt.Be)) * 1e-9
+                    c.write(f"    at s = {s_c[-1]:g} m (tether end) = {B_perp * I_bar[-1]:+.4e} N/m   "
+                            f"(at s = 0: {B_perp * I_bar[0]:+.3e})")
+
+        # ---- force per metre at the end-mass end of the tether, for each bias, averaged over the orbit ----
+        f_end = end_mass_force_per_metre(r)             # (n_orb, n_bias), signed
+        if np.isfinite(f_end).any():
+            n_ok = int(np.isfinite(f_end).all(axis=1).sum())
+            by_bias = np.nanmean(f_end, axis=0)         # mean over the orbit, for each bias
+            by_bias_mag = np.nanmean(np.abs(f_end), axis=0)
+            c.write(f"  force per metre at the end-mass end of the tether (s = {r.p.length:g} m), "
+                    f"for each bias, averaged over the orbit ({n_ok} orbit points, {r.p.duration_h:g} h):")
+            c.write("    + = along each orbit point's reference bearing (the direction for downward current)")
+            c.write(f"    {'V_bias (V)':>11}{'mean signed (N/m)':>22}{'mean |force| (N/m)':>22}")
+            for v_b, m_s, m_a in zip(r.V_bias, by_bias, by_bias_mag):
+                c.write(f"    {v_b:>+11.2f}{m_s:>+22.4e}{m_a:>22.4e}")
+            c.write(f"    {'all biases':>11}{np.nanmean(sweep_mean(r, f_end)):>+22.4e}"
+                    f"{np.nanmean(sweep_mean(r, np.abs(f_end))):>22.4e}   (bias-averaged, trapezoid rule)")
 
     def cmd_export(self):
         self.need_results()
