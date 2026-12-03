@@ -1,0 +1,102 @@
+"""Orbit propagation and the plasma / magnetic-field lookup along it (independent of the tether)."""
+
+import io
+import contextlib
+from datetime import timedelta
+from types import SimpleNamespace
+
+import numpy as np
+
+from Physics.TetherSim import TetherSim
+from Physics.FinalTetherCurrentModels.iri_wmm_determination import (
+    get_iri_parameters,
+    get_wmm_parameters,
+)
+from Tether_Data_Sim import Earth_Mass, Earth_G, orbit_velocity_directions
+
+from . import config
+from .utils import scalar
+
+
+def build_orbit_cache(p, log, progress):
+    """Propagate the orbit and look up the plasma and magnetic field along it.
+    IRI and WMM are evaluated on a coarse grid of orbit points and interpolated in between.
+    None of this depends on the tether, so it is reused unless duration or time step change."""
+    orbital_velo = np.sqrt(Earth_G * Earth_Mass / config.INIT_ORBIT[0])
+    sim = TetherSim(list(config.INIT_ORBIT), config.INIT_TIME, p.sat_mass, p.length, p.diameter, 0, orbital_velo)
+    # No tether-current feedback into the orbit: pure two-body motion (as in Tether_Data_Sim.py)
+    sim.CurrentCalc.calculate = lambda *a, **k: (0.0, 0.0, 0.0, 0.0, 0.0, np.array([0.0]))
+
+    prop_dt = max(p.step_s, p.prop_s)                   # propagate no finer than needed
+    log(f"Propagating orbit (step {prop_dt:g} s"
+        + (f", interpolated onto the {p.step_s:g} s grid" if prop_dt > p.step_s else "") + ") ...")
+    with contextlib.redirect_stdout(io.StringIO()):     # silence TetherSim's per-step prints
+        sim.simulate(p.duration_h * 3600.0, prop_dt, debug=False)
+
+    lla, dll_raw, velos = sim.latlonalts, sim.dlatlons, sim.velos
+    if prop_dt > p.step_s:
+        n_c = len(lla)
+        t_c = np.arange(n_c) * prop_dt
+        t_f = np.arange(int(round((n_c - 1) * prop_dt / p.step_s)) + 1) * p.step_s
+
+        def resample(a):
+            a = np.asarray(a, dtype=float)
+            flat = a.reshape(len(a), -1)
+            cols = [np.interp(t_f, t_c, flat[:, c]) for c in range(flat.shape[1])]
+            return np.column_stack(cols).reshape((len(t_f),) + a.shape[1:])
+
+        lla = np.array(lla, dtype=float)
+        lon0 = lla[:, 1].copy()
+        lla[:, 1] = np.degrees(np.unwrap(np.radians(lon0)))     # no jump at the +-180 deg wrap
+        lla, dll_raw, velos = resample(lla), resample(dll_raw), resample(velos)
+        lla[:, 1] = np.mod(lla[:, 1], 360.0) if lon0.min() >= 0 else (lla[:, 1] + 180.0) % 360.0 - 180.0
+
+    n_orb = len(lla)
+    dlls, flipped = orbit_velocity_directions(lla, dll_raw)
+    if flipped:
+        log(f"WARNING: velocity direction at orbit point(s) {[k + 1 for k in flipped]} pointed against "
+            "the motion and was reversed.")
+
+    stride = max(1, int(round(p.lookup_s / p.step_s)))
+    idx = sorted(set(range(0, n_orb, stride)) | {n_orb - 1})
+    log(f"Looking up plasma and magnetic field at {len(idx)} of {n_orb} orbit points "
+        f"(every {stride * p.step_s:g} s, interpolated in between) ...")
+    samples = []
+    for c, i in enumerate(idx):
+        lat, lon, alt = lla[i]
+        t = config.INIT_TIME + timedelta(seconds=i * p.step_s)
+        iri = get_iri_parameters(t, alt, lat, lon)
+        wmm = get_wmm_parameters(t, alt, lat, lon)
+        samples.append({"ne": iri["ne"], "Te": iri["Te"], "Ti": iri["Ti"] if "Ti" in iri else None,
+                        "Bn": wmm["Bn"], "Be": wmm["Be"], "Bd": wmm["Bd"]})
+        progress(int(100 * (c + 1) / len(idx)))
+
+    k_all = np.arange(n_orb)
+    xs = np.asarray(idx, dtype=float)
+
+    def interp(key, log_scale=False):
+        """Value of samples[...][key] at every orbit point, in the same array shape the lookup returned."""
+        ys = np.array([scalar(sm[key]) for sm in samples])
+        if log_scale and np.all(ys > 0):
+            full = np.exp(np.interp(k_all, xs, np.log(ys)))
+        else:
+            full = np.interp(k_all, xs, ys)
+        shape = np.shape(np.asarray(samples[0][key], dtype=float))
+        return [np.zeros(shape) + v for v in full]
+
+    ne_all, Te_all = interp("ne", True), interp("Te")
+    Ti_all = interp("Ti") if samples[0]["Ti"] is not None else [None] * n_orb
+    Bn_all, Be_all, Bd_all = interp("Bn"), interp("Be"), interp("Bd")
+
+    pts = []
+    for i in range(n_orb):
+        lat, lon, alt = lla[i]
+        speed = velos[i]
+        dll = dlls[i]
+        norm = np.linalg.norm(dll)
+        pts.append(SimpleNamespace(
+            time=config.INIT_TIME + timedelta(seconds=i * p.step_s), lat=lat, lon=lon, alt=alt, speed=speed,
+            v_north=speed * dll[0] / norm, v_east=speed * dll[1] / norm,
+            ne=ne_all[i], Te=Te_all[i], Ti=Ti_all[i], Bn=Bn_all[i], Be=Be_all[i], Bd=Bd_all[i],
+        ))
+    return SimpleNamespace(key=(p.duration_h, p.step_s, p.prop_s, p.lookup_s), pts=pts)
