@@ -1091,6 +1091,7 @@ class ForcesTab(QtWidgets.QWidget):
         self.readout = QtWidgets.QLabel("")
         self.readout.setObjectName("readout")
         self.readout.setWordWrap(True)
+
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(self.readout)
         lay.addWidget(NavToolbar(self.canvas, self))
@@ -1099,9 +1100,13 @@ class ForcesTab(QtWidgets.QWidget):
     def draw(self):
         r = self.win.results
         self.fig.clear()
+
         if r is None:
-            self.fig.text(0.5, 0.5, "No results yet.\nType 'setup' or 'run' in the console.",
-                          ha="center", va="center", color=MUTED, fontsize=13)
+            self.fig.text(
+                0.5, 0.5,
+                "No results yet.\nType 'setup' or 'run' in the console.",
+                ha="center", va="center", color=MUTED, fontsize=13,
+            )
             self.canvas.draw_idle()
             return
 
@@ -1109,6 +1114,7 @@ class ForcesTab(QtWidgets.QWidget):
         gs = self.fig.add_gridspec(1, 2)
         ax_profile = self.fig.add_subplot(gs[0, 0])
         ax_orbit = self.fig.add_subplot(gs[0, 1])
+
         for ax in (ax_profile, ax_orbit):
             style_axes(ax)
 
@@ -1116,13 +1122,12 @@ class ForcesTab(QtWidgets.QWidget):
         pt = r.cache.pts[i]
         v_bearing = np.arctan2(_s(pt.v_east), _s(pt.v_north))
 
-        # Resolve the selected force profile into signed along-track and cross-track
-        # components. Bearings are measured clockwise from true north.
+        # Force components at each tether point. Bearings are clockwise from north.
         force_angle = np.radians(r.f_dir[i, j])
         relative_angle = force_angle - v_bearing
         force_mag = r.f_mag[i, j]
         force_x = force_mag * np.cos(relative_angle)
-        force_y = -force_mag * np.sin(relative_angle)  # positive to the left of travel
+        force_y = -force_mag * np.sin(relative_angle)
 
         ax_profile.plot(r.s, force_mag, "o-", color=MUTED, label="magnitude")
         ax_profile.plot(r.s, force_x, "o-", color=ACCENT, label="x: along-track")
@@ -1130,19 +1135,20 @@ class ForcesTab(QtWidgets.QWidget):
         ax_profile.axhline(0, color=GRID, lw=0.8)
         ax_profile.set_xlabel("position along tether s (m)")
         ax_profile.set_ylabel("force per metre (N/m)")
-        ax_profile.set_title("Force per metre along tether")
+        ax_profile.set_title(f"Force per metre, point {i + 1}, V_bias = {r.V_bias[j]:+.2f} V")
         ax_profile.legend(fontsize=8, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
-        # Resolve the integrated force at every orbit point into that point's
-        # along-track / cross-track frame, for the selected bias.
+        # Integrated force components across the orbit at the selected bias.
         ds = r.p.length / len(r.s)
         all_mag = np.nan_to_num(r.f_mag[:, j, :])
         all_angle = np.radians(np.nan_to_num(r.f_dir[:, j, :]))
-
         all_x = np.empty(len(r.t_min))
         all_y = np.empty(len(r.t_min))
+
         for k, orbit_pt in enumerate(r.cache.pts):
-            travel_bearing = np.arctan2(_s(orbit_pt.v_east), _s(orbit_pt.v_north))
+            travel_bearing = np.arctan2(
+                _s(orbit_pt.v_east), _s(orbit_pt.v_north)
+            )
             relative = all_angle[k] - travel_bearing
             all_x[k] = np.sum(all_mag[k] * np.cos(relative)) * ds
             all_y[k] = np.sum(-all_mag[k] * np.sin(relative)) * ds
@@ -1155,19 +1161,23 @@ class ForcesTab(QtWidgets.QWidget):
         ax_orbit.plot(r.t_min, all_total, "-", color=MUTED, label="magnitude")
         ax_orbit.plot(r.t_min, all_x, "-", color=ACCENT, label="x: along-track")
         ax_orbit.plot(r.t_min, all_y, "-", color=ORANGE, label="y: cross-track (+ left)")
-        ax_orbit.plot(r.t_min[i], all_total[i], "o", color=GREEN, label="selected point")
+        ax_orbit.plot(
+            r.t_min[i], all_total[i], "o", color=GREEN,
+            label=f"selected point {i + 1}",
+        )
         ax_orbit.axhline(0, color=GRID, lw=0.8)
         ax_orbit.set_xlabel("time (min)")
         ax_orbit.set_ylabel("total force (N)")
-        ax_orbit.set_title(f"Total force over orbit (V_bias = {r.V_bias[j]:+.2f} V)")
+        ax_orbit.set_title(f"Total force over orbit, V_bias = {r.V_bias[j]:+.2f} V")
         ax_orbit.legend(fontsize=8, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
         self.readout.setText(
-            f"Orbit point {i + 1}/{len(r.t_min)}  |  {r.times[i]:%Y-%m-%d %H:%M:%S}  |  "
-            f"V_bias = {r.V_bias[j]:+.2f} V\n"
+            f"Orbit point {i + 1}/{len(r.t_min)}  |  "
+            f"{r.times[i]:%Y-%m-%d %H:%M:%S}  |  V_bias = {r.V_bias[j]:+.2f} V\n"
             f"Total force = {r.F_total[i, j]:.3e} N at bearing "
             f"{r.F_bearing[i, j]:.1f} deg from true north  |  "
-            f"x along-track = {all_x[i]:+.3e} N, y cross-track (+ left) = {all_y[i]:+.3e} N"
+            f"x along-track = {all_x[i]:+.3e} N, "
+            f"y cross-track (+ left) = {all_y[i]:+.3e} N"
         )
         self.canvas.draw_idle()
 
@@ -1761,7 +1771,7 @@ class CurrentProfileTab(QtWidgets.QWidget):
 
 
 class AdcsTorqueTab(QtWidgets.QWidget):
-    """The restoring torque the ADCS must supply to hold the tether against the Lorentz force."""
+    """Display tether-induced torque and the opposite ADCS restoring torque."""
 
     def __init__(self, win):
         super().__init__()
@@ -1769,16 +1779,20 @@ class AdcsTorqueTab(QtWidgets.QWidget):
         self.cache = None
         self.fig = make_figure()
         self.canvas = FigureCanvas(self.fig)
+
         self.readout = QtWidgets.QLabel("")
         self.readout.setObjectName("readout")
         self.readout.setWordWrap(True)
+
         self.note = QtWidgets.QLabel(
-            "The tether is treated as hanging on the local vertical, hinged at the satellite. The Lorentz force on it "
-            "is horizontal, so its moment about the satellite's centre of mass is M = integral d(s) q(s) ds (d = distance "
-            "from the centre of mass, q = force per metre). The ADCS torque that cancels it is -M, split into roll and "
-            "pitch (no yaw). q(s) is rebuilt as a cubic spline through the force points, so more force points = more accuracy.")
+            "The tether is hinged at the satellite attachment point. Its force per metre is resolved into "
+            "x (along-track) and y (cross-track, + left), then integrated along the tether. For an attachment "
+            "below the centre of mass, the induced torque is roll = +attach_offset * Fy and "
+            "pitch = -attach_offset * Fx. The ADCS restoring torque is equal and opposite."
+        )
         self.note.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
         self.note.setWordWrap(True)
+
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(self.readout)
         lay.addWidget(NavToolbar(self.canvas, self))
@@ -1787,71 +1801,119 @@ class AdcsTorqueTab(QtWidgets.QWidget):
 
     def torque(self, r):
         end = TETHER_SATELLITE_END
-        key = (id(r), self.win.params.attach_offset, end)
+        offset = self.win.params.attach_offset
+        key = (id(r), offset, end)
         if self.cache is None or self.cache[0] != key:
-            self.cache = (key, adcs_restoring_torque(r, self.win.params.attach_offset, end))
+            self.cache = (
+                key,
+                adcs_restoring_torque(r, offset, end),
+            )
         return self.cache[1]
 
     def draw(self):
         r = self.win.results
         self.fig.clear()
+
         if r is None:
             self.readout.setText("")
-            self.fig.text(0.5, 0.5, "No results yet.\nPress Run (or type 'run').", ha="center", va="center",
-                          color=MUTED, fontsize=13)
+            self.fig.text(
+                0.5,
+                0.5,
+                "No results yet.\nPress Run (or type 'run').",
+                ha="center",
+                va="center",
+                color=MUTED,
+                fontsize=13,
+            )
             self.canvas.draw_idle()
             return
+
+        # Use the current slider values on every redraw.
         i, j = self.win.selector.values()
         T = self.torque(r)
-        mN = 1e3                                          # N m -> mN m
         V, t = r.V_bias, r.t_min
+        mN = 1e3  # N m -> mN m
+
         gs = self.fig.add_gridspec(2, 2)
-        ax1 = self.fig.add_subplot(gs[0, 0])
-        ax2 = self.fig.add_subplot(gs[0, 1])
-        ax4 = self.fig.add_subplot(gs[1, :])
-        for ax in (ax1, ax2, ax4):
+        ax_bias = self.fig.add_subplot(gs[0, 0])
+        ax_time = self.fig.add_subplot(gs[0, 1])
+        ax_points = self.fig.add_subplot(gs[1, :])
+        for ax in (ax_bias, ax_time, ax_points):
             style_axes(ax)
 
-        # ---- against bias at the selected orbit point ----
-        ax1.plot(V, T.roll[i] * mN, color=ACCENT, label="roll (along-track)")
-        ax1.plot(V, T.pitch[i] * mN, color=GREEN, label="pitch (cross-track)")
-        ax1.plot(V, T.mag[i] * mN, color=MUTED, ls="--", lw=1.0, label="magnitude")
-        ax1.axvline(V[j], color=ORANGE, lw=0.8)
-        ax1.axhline(0, color=GRID, lw=0.8)
-        ax1.set_xlabel("V_bias (V)")
-        ax1.set_ylabel("ADCS restoring torque (mN m)")
-        ax1.set_title(f"Torque against bias, orbit point {i + 1}", fontsize=10)
-        ax1.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+        # Bias sweep at the selected orbit point; mark the selected bias.
+        ax_bias.plot(V, T.tether_roll[i] * mN, color=ACCENT, label="induced roll")
+        ax_bias.plot(V, T.tether_pitch[i] * mN, color=GREEN, label="induced pitch")
+        ax_bias.plot(
+            V,
+            T.tether_mag[i] * mN,
+            color=MUTED,
+            ls="--",
+            lw=1.0,
+            label="induced torque magnitude",
+        )
+        ax_bias.axvline(V[j], color=ORANGE, lw=1.0, label=f"selected bias {V[j]:+.2f} V")
+        ax_bias.plot(V[j], T.tether_roll[i, j] * mN, "o", color=ACCENT, ms=6)
+        ax_bias.plot(V[j], T.tether_pitch[i, j] * mN, "o", color=GREEN, ms=6)
+        ax_bias.axhline(0, color=GRID, lw=0.8)
+        ax_bias.set_xlabel("V_bias (V)")
+        ax_bias.set_ylabel("tether-induced torque (mN m)")
+        ax_bias.set_title(f"Bias sweep at selected orbit point {i + 1}")
+        ax_bias.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
-        # ---- against time at the selected bias ----
-        ax2.plot(t, T.roll[:, j] * mN, color=ACCENT, label="roll")
-        ax2.plot(t, T.pitch[:, j] * mN, color=GREEN, label="pitch")
-        ax2.axvline(t[i], color=ORANGE, lw=0.8)
-        ax2.axhline(0, color=GRID, lw=0.8)
-        ax2.set_xlabel("time (min)")
-        ax2.set_ylabel("ADCS restoring torque (mN m)")
-        ax2.set_title(f"Torque over the orbit, V_bias = {V[j]:+.1f} V", fontsize=10)
-        ax2.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+        # Orbit history at the selected bias; mark the selected orbit point.
+        ax_time.plot(t, T.tether_roll[:, j] * mN, color=ACCENT, label="induced roll")
+        ax_time.plot(t, T.tether_pitch[:, j] * mN, color=GREEN, label="induced pitch")
+        ax_time.axvline(t[i], color=ORANGE, lw=1.0, label=f"selected time {t[i]:.2f} min")
+        ax_time.plot(t[i], T.tether_roll[i, j] * mN, "o", color=ACCENT, ms=6)
+        ax_time.plot(t[i], T.tether_pitch[i, j] * mN, "o", color=GREEN, ms=6)
+        ax_time.axhline(0, color=GRID, lw=0.8)
+        ax_time.set_xlabel("time (min)")
+        ax_time.set_ylabel("tether-induced torque (mN m)")
+        ax_time.set_title(f"Orbit history at selected bias {V[j]:+.2f} V")
+        ax_time.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
-        # ---- roll and pitch contributions from each force point ----
-        width = 0.36 * r.p.length / len(r.s)
-        roll_contrib = -T.attach_offset * T.w_net * T.qy[i, j] * mN
+        # Force-point contributions for the exact selected orbit point and bias.
+        n_points = len(r.s)
+        width = 0.36 * r.p.length / n_points
+        roll_contrib = T.attach_offset * T.w_net * T.qy[i, j] * mN
         pitch_contrib = -T.attach_offset * T.w_net * T.qx[i, j] * mN
 
-        ax4.bar(r.s - width / 2, roll_contrib, width=width, color=ACCENT,
-                label="roll contribution")
-        ax4.bar(r.s + width / 2, pitch_contrib, width=width, color=GREEN,
-                label="pitch contribution")
-        ax4.axhline(0, color=GRID, lw=0.8)
-        ax4.set_xlabel("position along tether s (m)")
-        ax4.set_ylabel("torque contribution (mN m)")
-        ax4.set_title(
-            f"Force-point contributions "
-            f"(roll sum = {T.roll[i, j] * mN:+.3g}, "
-            f"pitch sum = {T.pitch[i, j] * mN:+.3g} mN m)",
-            fontsize=10,
+        ax_points.bar(
+            r.s - width / 2,
+            roll_contrib,
+            width=width,
+            color=ACCENT,
+            label="induced roll contribution",
         )
-        ax4.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+        ax_points.bar(
+            r.s + width / 2,
+            pitch_contrib,
+            width=width,
+            color=GREEN,
+            label="induced pitch contribution",
+        )
+        ax_points.axhline(0, color=GRID, lw=0.8)
+        ax_points.set_xlabel("position along tether s (m)")
+        ax_points.set_ylabel("torque contribution (mN m)")
+        ax_points.set_title(
+            f"Contributions at orbit point {i + 1}, V_bias = {V[j]:+.2f} V "
+            f"(roll {T.tether_roll[i, j] * mN:+.3g}, "
+            f"pitch {T.tether_pitch[i, j] * mN:+.3g} mN m)"
+        )
+        ax_points.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+
+        self.readout.setText(
+            f"Orbit point {i + 1}/{len(t)}  |  time = {t[i]:.2f} min  |  "
+            f"V_bias = {V[j]:+.2f} V  |  attachment offset = {T.attach_offset:g} m\n"
+            f"Tether-induced torque: roll = {T.tether_roll[i, j]:+.4e} N m, "
+            f"pitch = {T.tether_pitch[i, j]:+.4e} N m, "
+            f"magnitude = {T.tether_mag[i, j]:.4e} N m  |  "
+            f"ADCS restoring torque: roll = {T.roll[i, j]:+.4e} N m, "
+            f"pitch = {T.pitch[i, j]:+.4e} N m"
+        )
+
+        self.canvas.draw_idle()
 
 
 class PositionsTab(QtWidgets.QWidget):
