@@ -345,31 +345,88 @@ def tether_lever_arm(L, satellite_end=None, attach_offset=0.0):
 
 
 def adcs_restoring_torque(r, attach_offset=0.0, satellite_end=None):
-    """Torque the ADCS must supply to cancel the torque the tether puts on the satellite.
+    """Integrate local force components and calculate tether-induced and ADCS torques.
 
-    The tether is flexible, so it can pull on the satellite only at the attachment point and transmits no
-    moment. In quasi-static balance the tether and end mass carry the Lorentz load, so the force the tether
-    exerts on the satellite is the net lateral Lorentz force
-        F = integral q(s) ds        (horizontal, perpendicular to B; q = signed force per metre)
-    found from the force points as a cubic-spline integral (see force_point_weights). It acts at the
-    attachment point, attach_offset below the satellite's centre of mass along the local vertical, so the
-    torque about the centre of mass is  tau = r_att x F,  of size  M = attach_offset * F, about a horizontal
-    axis perpendicular to the force. The ADCS torque that cancels it is -M, split into roll (along-track
-    axis) and pitch (cross-track axis); yaw is zero. If the tether is attached at the centre of mass
-    (attach_offset = 0) the torque is zero. satellite_end is kept for compatibility and is not used.
-    Shapes are (n_orb, n_bias). Positive q is along each orbit point's reference bearing."""
+    Local axes: +x along-track, +y cross-track (+ left), +z up.
+    The tether attaches attach_offset metres below the centre of mass.
+
+    Tether-induced torque:
+        roll  = +attach_offset * Fy
+        pitch = -attach_offset * Fx
+
+    ADCS restoring torque is equal and opposite. The returned .roll/.pitch
+    fields retain their existing ADCS-restoring meaning.
+    """
     L = r.p.length
-    lever = lambda s: attach_offset + 0.0 * np.asarray(s, dtype=float)      # one lever arm: the attachment offset
-    w_net, w_mom, w_mid = force_point_weights(r.s, L, lever)               # w_mom = offset * w_net
-    q = np.where(r.f_mag == 0.0, 0.0, r.f_mag * np.cos(np.radians(r.f_dir - r.ref_bearing[:, None, None])))
-    M = np.einsum("ijk,k->ij", q, w_mom)
-    vb = np.degrees(np.arctan2([_s(pt.v_east) for pt in r.cache.pts], [_s(pt.v_north) for pt in r.cache.pts]))
-    delta = np.radians(r.ref_bearing - vb)[:, None]
+
+    # Resolve force bearings into the local along-track / cross-track frame.
+    travel_bearing = np.array([
+        np.arctan2(_s(pt.v_east), _s(pt.v_north))
+        for pt in r.cache.pts
+    ])
+    relative_bearing = np.radians(r.f_dir) - travel_bearing[:, None, None]
+
+    # Signed force per metre: +x along-track, +y left of travel.
+    qx = np.where(
+        r.f_mag == 0.0,
+        0.0,
+        r.f_mag * np.cos(relative_bearing),
+    )
+    qy = np.where(
+        r.f_mag == 0.0,
+        0.0,
+        -r.f_mag * np.sin(relative_bearing),
+    )
+
+    # Integrate each component along the tether. A unit lever makes w_net the
+    # spline-integral weights and w_mid the ordinary midpoint-rule weights.
+    unit_lever = lambda s: np.ones_like(np.asarray(s, dtype=float))
+    w_net, _, w_mid = force_point_weights(r.s, L, unit_lever)
+
+    Fx = np.einsum("ijk,k->ij", qx, w_net)
+    Fy = np.einsum("ijk,k->ij", qy, w_net)
+    Fx_mid = np.einsum("ijk,k->ij", qx, w_mid)
+    Fy_mid = np.einsum("ijk,k->ij", qy, w_mid)
+
+    # Moment from the attachment position (0, 0, -attach_offset) crossed
+    # with the integrated force (Fx, Fy, 0).
+    tether_roll = attach_offset * Fy
+    tether_pitch = -attach_offset * Fx
+    tether_mag = np.hypot(tether_roll, tether_pitch)
+
+    tether_roll_mid = attach_offset * Fy_mid
+    tether_pitch_mid = -attach_offset * Fx_mid
+    tether_mag_mid = np.hypot(tether_roll_mid, tether_pitch_mid)
+
+    # The ADCS torque required to restore the satellite is the opposite moment.
+    adcs_roll = -tether_roll
+    adcs_pitch = -tether_pitch
+    adcs_mag = tether_mag
+
     return SimpleNamespace(
-        q=q, M=M, M_mid=np.einsum("ijk,k->ij", q, w_mid), F=np.einsum("ijk,k->ij", q, w_net),
-        roll=M * np.sin(delta), pitch=-M * np.cos(delta), mag=np.abs(M),
-        w_mom=w_mom, w_mid=w_mid, w_net=w_net, attach_offset=attach_offset,
-        satellite_end=TETHER_SATELLITE_END if satellite_end is None else satellite_end)
+        qx=qx, qy=qy,
+        Fx=Fx, Fy=Fy, F=np.hypot(Fx, Fy),
+        tether_roll=tether_roll,
+        tether_pitch=tether_pitch,
+        tether_mag=tether_mag,
+        tether_roll_mid=tether_roll_mid,
+        tether_pitch_mid=tether_pitch_mid,
+        # Existing names continue to mean ADCS restoring torque.
+        roll=adcs_roll,
+        pitch=adcs_pitch,
+        mag=adcs_mag,
+        M=tether_mag,
+        M_mid=tether_mag_mid,
+        roll_mid=-tether_roll_mid,
+        pitch_mid=-tether_pitch_mid,
+        w_net=w_net,
+        w_mom=attach_offset * w_net,
+        w_mid=w_mid,
+        attach_offset=attach_offset,
+        satellite_end=(
+            TETHER_SATELLITE_END if satellite_end is None else satellite_end
+        ),
+    )
 
 
 def sweep_mean(r, x):
@@ -388,12 +445,11 @@ def adcs_summary_lines(r, T, i, j):
     peak = np.nanmax(T.mag[i]) if np.isfinite(T.mag[i]).any() else np.nan
     out = [f"Orbit point {i + 1}, V_bias = {bias:+.2f} V  (flexible tether, attached {T.attach_offset:g} m "
            f"below the centre of mass)",
-           f"  net lateral force the tether exerts on the satellite   F = {T.F[i, j]:+.4e} N  "
-           f"(+ = along bearing {r.ref_bearing[i]:.1f} deg)",
-           f"  torque about the CoM from that force                   M = {T.attach_offset:g} m x F = {T.M[i, j]:+.4e} N m",
-           f"  ADCS restoring torque             roll (along-track) = {T.roll[i, j]:+.4e} N m,  "
-           f"pitch (cross-track) = {T.pitch[i, j]:+.4e} N m,  yaw = 0",
-           f"                                    magnitude = {T.mag[i, j]:.4e} N m",
+           f"  integrated force: Fx (along-track) = {T.Fx[i, j]:+.4e} N, "
+           f"Fy (cross-track, + left) = {T.Fy[i, j]:+.4e} N",
+           f"  ADCS restoring torque: roll = {T.roll[i, j]:+.4e} N m, "
+           f"pitch = {T.pitch[i, j]:+.4e} N m, yaw = 0",
+           f"  torque magnitude = {T.mag[i, j]:.4e} N m",
            f"  over this orbit point's bias sweep: mean (steady part) roll {mean_roll:+.3e}, pitch {mean_pitch:+.3e}, "
            f"|M| mean {mean_mag:.3e}; peak |M| {peak:.3e} N m"]
     if np.isfinite(T.mag).any():
@@ -402,9 +458,9 @@ def adcs_summary_lines(r, T, i, j):
     if T.attach_offset == 0:
         out.append("  NOTE: attach_offset = 0 (tether attached at the centre of mass), so the torque is zero. "
                    "Set attach_offset to the real offset, e.g. 0.15 for the bottom of a 3U cubesat.")
-    elif np.isfinite(T.F[i, j]) and T.F[i, j] != 0:
-        out.append(f"  net force from the {len(r.s)} force points: spline integral vs simple midpoint sum "
-                   f"differ by {100 * (T.M_mid[i, j] / T.M[i, j] - 1):+.2f} %")
+    elif np.isfinite(T.M[i, j]) and T.M[i, j] != 0:
+        out.append(f"  torque magnitude from spline integration vs midpoint rule differs by "
+                   f"{100 * (T.M_mid[i, j] / T.M[i, j] - 1):+.2f} %")
     return out
 
 
@@ -1048,54 +1104,72 @@ class ForcesTab(QtWidgets.QWidget):
                           ha="center", va="center", color=MUTED, fontsize=13)
             self.canvas.draw_idle()
             return
+
         i, j = self.win.selector.values()
-        gs = self.fig.add_gridspec(2, 2)
-        ax1 = self.fig.add_subplot(gs[0, 0])
-        ax2 = self.fig.add_subplot(gs[0, 1])
-        ax3 = self.fig.add_subplot(gs[1, :])
-        for ax in (ax1, ax2, ax3):
+        gs = self.fig.add_gridspec(1, 2)
+        ax_profile = self.fig.add_subplot(gs[0, 0])
+        ax_orbit = self.fig.add_subplot(gs[0, 1])
+        for ax in (ax_profile, ax_orbit):
             style_axes(ax)
 
-        # 1. force per metre along the tether (+ bearing)
-        ax1.plot(r.s, r.f_mag[i, j], "o-", color=ACCENT)
-        ax1.set_xlabel("position along tether s (m)")
-        ax1.set_ylabel("force per metre (N/m)", color=ACCENT)
-        ax1.set_title("Force per metre along tether")
-        ax1b = ax1.twinx()
-        ax1b.plot(r.s, r.f_dir[i, j], "s", color=ORANGE, ms=4)
-        ax1b.set_ylim(0, 360)
-        ax1b.set_yticks([0, 90, 180, 270, 360])
-        ax1b.set_ylabel("bearing (deg from N)", color=ORANGE)
-        ax1b.tick_params(colors=MUTED, labelsize=8)
-        for sp in ax1b.spines.values():
-            sp.set_color(GRID)
+        # Local CubeSat frame: x = along-track, y = cross-track (+ left), z = up.
+        pt = r.cache.pts[i]
+        v_bearing = np.arctan2(_s(pt.v_east), _s(pt.v_north))
 
-        # 2. total force vs bias at this orbit point
-        ax2.plot(r.V_bias, r.F_signed[i], "-", color=GREEN)
-        ax2.plot(r.V_bias[j], r.F_signed[i, j], "o", color=ORANGE)
-        ax2.axhline(0, color=GRID, lw=0.8)
-        ax2.set_xlabel("V_bias (V)")
-        ax2.set_ylabel("total force (N)")
-        ax2.set_title("Total force vs bias (this orbit point)")
+        # Resolve the selected force profile into signed along-track and cross-track
+        # components. Bearings are measured clockwise from true north.
+        force_angle = np.radians(r.f_dir[i, j])
+        relative_angle = force_angle - v_bearing
+        force_mag = r.f_mag[i, j]
+        force_x = force_mag * np.cos(relative_angle)
+        force_y = -force_mag * np.sin(relative_angle)  # positive to the left of travel
 
-        # 3. total force vs orbit time at this bias
-        ax3.plot(r.t_min, r.F_signed[:, j], "-", color=GREEN)
-        ax3.plot(r.t_min[i], r.F_signed[i, j], "o", color=ORANGE)
-        ax3.axhline(0, color=GRID, lw=0.8)
-        ax3.set_xlabel("time (min)")
-        ax3.set_ylabel("total force (N)")
-        ax3.set_title("Total force over the orbit (this bias)")
+        ax_profile.plot(r.s, force_mag, "o-", color=MUTED, label="magnitude")
+        ax_profile.plot(r.s, force_x, "o-", color=ACCENT, label="x: along-track")
+        ax_profile.plot(r.s, force_y, "o-", color=ORANGE, label="y: cross-track (+ left)")
+        ax_profile.axhline(0, color=GRID, lw=0.8)
+        ax_profile.set_xlabel("position along tether s (m)")
+        ax_profile.set_ylabel("force per metre (N/m)")
+        ax_profile.set_title("Force per metre along tether")
+        ax_profile.legend(fontsize=8, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
-        n_t = len(r.t_min)
+        # Resolve the integrated force at every orbit point into that point's
+        # along-track / cross-track frame, for the selected bias.
+        ds = r.p.length / len(r.s)
+        all_mag = np.nan_to_num(r.f_mag[:, j, :])
+        all_angle = np.radians(np.nan_to_num(r.f_dir[:, j, :]))
 
-        Ft, Fb, Fs = r.F_total[i, j], r.F_bearing[i, j], r.F_signed[i, j]
+        all_x = np.empty(len(r.t_min))
+        all_y = np.empty(len(r.t_min))
+        for k, orbit_pt in enumerate(r.cache.pts):
+            travel_bearing = np.arctan2(_s(orbit_pt.v_east), _s(orbit_pt.v_north))
+            relative = all_angle[k] - travel_bearing
+            all_x[k] = np.sum(all_mag[k] * np.cos(relative)) * ds
+            all_y[k] = np.sum(-all_mag[k] * np.sin(relative)) * ds
+
+        no_data = np.isnan(r.f_mag[:, j, :]).all(axis=1)
+        all_x[no_data] = np.nan
+        all_y[no_data] = np.nan
+        all_total = np.hypot(all_x, all_y)
+
+        ax_orbit.plot(r.t_min, all_total, "-", color=MUTED, label="magnitude")
+        ax_orbit.plot(r.t_min, all_x, "-", color=ACCENT, label="x: along-track")
+        ax_orbit.plot(r.t_min, all_y, "-", color=ORANGE, label="y: cross-track (+ left)")
+        ax_orbit.plot(r.t_min[i], all_total[i], "o", color=GREEN, label="selected point")
+        ax_orbit.axhline(0, color=GRID, lw=0.8)
+        ax_orbit.set_xlabel("time (min)")
+        ax_orbit.set_ylabel("total force (N)")
+        ax_orbit.set_title(f"Total force over orbit (V_bias = {r.V_bias[j]:+.2f} V)")
+        ax_orbit.legend(fontsize=8, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+
         self.readout.setText(
-            f"Orbit point {i + 1}/{n_t}  |  {r.times[i]:%Y-%m-%d %H:%M:%S}  |  V_bias = {r.V_bias[j]:+.2f} V\n"
-            f"Total force = {Ft:.3e} N at bearing {Fb:.1f} deg from true north   |   "
-            f"signed = {Fs:+.3e} N (+ = along {r.ref_bearing[i]:.1f} deg, the direction for downward current)"
+            f"Orbit point {i + 1}/{len(r.t_min)}  |  {r.times[i]:%Y-%m-%d %H:%M:%S}  |  "
+            f"V_bias = {r.V_bias[j]:+.2f} V\n"
+            f"Total force = {r.F_total[i, j]:.3e} N at bearing "
+            f"{r.F_bearing[i, j]:.1f} deg from true north  |  "
+            f"x along-track = {all_x[i]:+.3e} N, y cross-track (+ left) = {all_y[i]:+.3e} N"
         )
         self.canvas.draw_idle()
-
 
 def style_axes3d(ax):
     ax.set_facecolor(PANEL)
@@ -1759,18 +1833,25 @@ class AdcsTorqueTab(QtWidgets.QWidget):
         ax2.set_title(f"Torque over the orbit, V_bias = {V[j]:+.1f} V", fontsize=10)
         ax2.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
-        # ---- what each force point contributes ----
-        q = T.q[i, j]
-        ax4.bar(r.s, T.w_mom * q * mN, width=0.8 * r.p.length / len(r.s), color=ACCENT, label="spline weights (used)")
-        ax4.plot(r.s, T.w_mid * q * mN, "o", color=ORANGE, ms=4, label="simple midpoint rule")
+        # ---- roll and pitch contributions from each force point ----
+        width = 0.36 * r.p.length / len(r.s)
+        roll_contrib = -T.attach_offset * T.w_net * T.qy[i, j] * mN
+        pitch_contrib = -T.attach_offset * T.w_net * T.qx[i, j] * mN
+
+        ax4.bar(r.s - width / 2, roll_contrib, width=width, color=ACCENT,
+                label="roll contribution")
+        ax4.bar(r.s + width / 2, pitch_contrib, width=width, color=GREEN,
+                label="pitch contribution")
         ax4.axhline(0, color=GRID, lw=0.8)
         ax4.set_xlabel("position along tether s (m)")
-        ax4.set_ylabel("moment contribution (mN m)")
-        ax4.set_title(f"Contribution of each force point to M (sum = {T.M[i, j] * mN:+.3g} mN m)", fontsize=10)
+        ax4.set_ylabel("torque contribution (mN m)")
+        ax4.set_title(
+            f"Force-point contributions "
+            f"(roll sum = {T.roll[i, j] * mN:+.3g}, "
+            f"pitch sum = {T.pitch[i, j] * mN:+.3g} mN m)",
+            fontsize=10,
+        )
         ax4.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
-
-        self.readout.setText("\n".join(adcs_summary_lines(r, T, i, j)))
-        self.canvas.draw_idle()
 
 
 class PositionsTab(QtWidgets.QWidget):
@@ -1786,8 +1867,12 @@ class PositionsTab(QtWidgets.QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.note = QtWidgets.QLabel(
-            "s is measured from the s = 0 end of the current profile, assumed to be the main "
-            "satellite; the end mass hangs nadir, so altitude = satellite altitude - s.")
+            "The tether is treated as hanging on the local vertical, hinged at the satellite. "
+            "Force per metre is resolved into x (along-track) and y (cross-track, + left), then "
+            "integrated along the tether. The net force acts at the attachment point below the "
+            "centre of mass. With the existing sign convention, roll = -attach_offset * Fy and "
+            "pitch = -attach_offset * Fx; yaw is zero. Force components between force points are "
+            "reconstructed using spline integration.")
         self.note.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
         self.note.setWordWrap(True)
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
