@@ -5,8 +5,8 @@ Fundamentally, the EDT operates on the same principles we observe in electric mo
 
 <p align="center">
   <img src="images/EDT.jpg" width="600" alt="Description">
-  Electrodynamic Tether Fundamental Principles [2]
 </p>
+Electrodynamic Tether Fundamental Principles [2]
 
 ## Purpose
 But why do we care about these numbers? We know that due to coronal mass ejections form the sun, as well as interstellar activities, Earth's magnetic field and ionosphere can be significantly disrupted, where as majority of satellites are featured in Low Earth Orbit, these fluctuations also cause a significant disruption to these satellites, where infrastructure on the ground in the modern era rely on an ever growing reliance on space infrastructure, particularly with Communications, Internet and Global Navigation Systems. As such, with expectations of increased solar activity, these satellites are at a significant risk of failures, where we have already seen that with failures such as Telstra in Australia due to outdated technology (July) [3]. So it is essential to be able measure changes in such parameters to help improve the dated infrastructure in space at the moment.
