@@ -3,10 +3,10 @@ An Electrodynamic Tether (EDT) is the primary payload featured on the UNSW AUStr
 
 Fundamentally, the EDT operates on the same principles we observe in electric motors and generators, a current carrying conductor moving through a magnetic field, where for this case it is for a current carrying tether moving through Earth's magnetic field. Once deployed from the satellite, the tether exploits the interaction between current carrying conductors moving through Earth's magnetic field to generate an electromotive force (emf) across its length, where the bare tether is able to interact with the local plasma to generate a corresponding current through the tether. By then applying an additional bias to the voltage profile of the tether, and varying it, current received by tether thus correspondingly varies where from such interactions a current-voltage (I-V) characteristic can be derived, where using I-V curve, key ionospheric parameters can be diagnosed, namely ion and electron densities and temperatures as well as the plasma potential.
 
-<p align="center">
-  <img src="images/EDT.jpg" width="600" alt="Description">
-</p>
-Electrodynamic Tether Fundamental Principles [2]
+<figure>
+  <img src="images/EDT.jpg" alt="Electrodynamic Tether Operation">
+  <figcaption>Figure 1: Electrodynamic Tether Physical Principles </figcaption>
+</figure>
 
 ## Purpose
 But why do we care about these numbers? We know that due to coronal mass ejections form the sun, as well as interstellar activities, Earth's magnetic field and ionosphere can be significantly disrupted, where as majority of satellites are featured in Low Earth Orbit, these fluctuations also cause a significant disruption to these satellites, where infrastructure on the ground in the modern era rely on an ever growing reliance on space infrastructure, particularly with Communications, Internet and Global Navigation Systems. As such, with expectations of increased solar activity, these satellites are at a significant risk of failures, where we have already seen that with failures such as Telstra in Australia due to outdated technology (July) [3]. So it is essential to be able measure changes in such parameters to help improve the dated infrastructure in space at the moment.
