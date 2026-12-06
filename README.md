@@ -28,7 +28,7 @@ Current capabilities have expanded significantly beyond this, as shown in Figure
 <p align="center">
   <img src="images/tether_console.png" width="650" alt="Electrodynamic Tether Software">
 </p>
-Figure 2: Electrodynamic Tether Electromagnetic and Mechanical Interaction Console[2]
+Figure 2: Electrodynamic Tether Electromagnetic and Mechanical Interaction Console
 
 ## Key Files
 TetherSimMain.py --> Main run file input tether properties and satellite properties, determines orbital deflection, current profiles of tether etc. 
