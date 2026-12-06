@@ -5,7 +5,7 @@ Fundamentally, the EDT operates on the same principles we observe in electric mo
 
 <figure align="center">
   <img src="images/EDT.jpg" alt="Electrodynamic Tether Operation">
-  <figcaption>Figure 1: Electrodynamic Tether Physical Principles </figcaption>
+  <figcaption>Figure 1: Electrodynamic Tether Physical Principles[2] </figcaption>
 </figure>
 
 ## Purpose
