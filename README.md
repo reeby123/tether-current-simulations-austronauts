@@ -4,7 +4,7 @@ An Electrodynamic Tether (EDT) is the primary payload featured on the UNSW AUStr
 Fundamentally, the EDT operates on the same principles we observe in electric motors and generators, a current carrying conductor moving through a magnetic field, where for this case it is for a current carrying tether moving through Earth's magnetic field. Once deployed from the satellite, the tether exploits the interaction between current carrying conductors moving through Earth's magnetic field to generate an electromotive force (emf) across its length, where the bare tether is able to interact with the local plasma to generate a corresponding current through the tether. By then applying an additional bias to the voltage profile of the tether, and varying it, current received by tether thus correspondingly varies where from such interactions a current-voltage (I-V) characteristic can be derived, where using I-V curve, key ionospheric parameters can be diagnosed, namely ion and electron densities and temperatures as well as the plasma potential.
 
 <p align="center">
-  <img src="images/EDT.jpg" width="650" alt="Description">
+  <img src="images/EDT.jpg" width="650" alt="Electrodynamic Tether Principles">
 </p>
 Figure 1: Electrodynamic Tether Physical Principles[2]
 
@@ -24,6 +24,11 @@ Hence, this repository aims to provide a simulation environment to explore the E
 The key functionalities of current simulations were developed base of off results from the team at the PreMIC10 competition for a novel active electrodynamic tether simulation for orbital debris avoidance, where the concept placed 3rd out of the international range of selected finalists. The initial code for this was under the directory /MIC_results/ where files under directory are able to determine current along the length of the tether, where using magnetic field points throughout a propagated orbit, the force applied to the satellite could be determined. Directory simply shows the code used for redundancy as well as results of the team from the MIC competition. 
 
 Current capabilities have expanded significantly beyond this, as shown in Figure 2, where beyond just the Excel spreadsheets in the MIC_results directory, it is now demonstrated in its own simulation interface, which is much more aesthetically pleasing, but beyond that also solves significantly quicker too! Current capabilities available,
+
+<p align="center">
+  <img src="images/tether_console.png" width="650" alt="Electrodynamic Tether Software">
+</p>
+Figure 2: Electrodynamic Tether Electromagnetic and Mechanical Interaction Console[2]
 
 ## Key Files
 TetherSimMain.py --> Main run file input tether properties and satellite properties, determines orbital deflection, current profiles of tether etc. 
