@@ -4,7 +4,7 @@ An Electrodynamic Tether (EDT) is the primary payload featured on the UNSW AUStr
 Fundamentally, the EDT operates on the same principles we observe in electric motors and generators, a current carrying conductor moving through a magnetic field, where for this case it is for a current carrying tether moving through Earth's magnetic field. Once deployed from the satellite, the tether exploits the interaction between current carrying conductors moving through Earth's magnetic field to generate an electromotive force (emf) across its length, where the bare tether is able to interact with the local plasma to generate a corresponding current through the tether. By then applying an additional bias to the voltage profile of the tether, and varying it, current received by tether thus correspondingly varies where from such interactions a current-voltage (I-V) characteristic can be derived, where using I-V curve, key ionospheric parameters can be diagnosed, namely ion and electron densities and temperatures as well as the plasma potential.
 
 <p align="center">
-  <img src="images/EDT.jpg" width="300" alt="Description">
+  <img src="images/EDT.jpg" width="750" alt="Description">
 </p>
 *This is the caption text*
 
