@@ -1,16 +1,15 @@
 # Tether Current Simulations AUStronauts
-An Electrodynamic Tether (EDT) is the primary payload featured on the UNSW AUStronauts EORA-1 Satellite. It is aimed to be deployed from the satellite to feature as a capability to measure local space weather parameters, where it is also to feature a capability to operate as a  typical passive deorbiting/active station keeping device [1]. 
+An Electrodynamic Tether (EDT) is the primary payload featured on the UNSW AUStronauts EORA-1 Satellite. It is aimed to be deployed from the 3U CubeSat to feature as a capability to measure local space weather parameters, where it is also to feature a capability to operate as a  typical passive deorbiting/active station keeping device [1]. 
 
 Fundamentally, the EDT operates on the same principles we observe in electric motors and generators, a current carrying conductor moving through a magnetic field, where for this case it is for a current carrying tether moving through Earth's magnetic field. Once deployed from the satellite, the tether exploits the interaction between current carrying conductors moving through Earth's magnetic field to generate an electromotive force (emf) across its length, where the bare tether is able to interact with the local plasma to generate a corresponding current through the tether. By then applying an additional bias to the voltage profile of the tether, and varying it, current received by tether thus correspondingly varies where from such interactions a current-voltage (I-V) characteristic can be derived, where using I-V curve, key ionospheric parameters can be diagnosed, namely ion and electron densities and temperatures as well as the plasma potential.
 
 <p align="center">
-  <img src="images/EDT.jpg" width="750" alt="Description">
+  <img src="images/EDT.jpg" width="600" alt="Description">
+  Electrodynamic Tether Fundamental Principles [2]
 </p>
-*This is the caption text*
-
 
 ## Purpose
-But why do we care about these numbers? We know that due to coronal mass ejections form the sun, as well as interstellar activities, Earth's magnetic field and ionosphere can be significantly disrupted, where as majority of satellites are featured in Low Earth Orbit, these fluctuations also cause a significant disruption to these satellites, where infrastructure on the ground in the modern era rely on an ever growing reliance on space infrastructure, particularly with Communications, Internet and Global Navigation Systems. As such, with expectations of increased solar activity, these satellites are at a significant risk of failures, where we have already seen that with failures such as Telstra in Australia due to outdated technology (July) [2]. So it is essential to be able measure changes in such parameters to help improve the dated infrastructure in space at the moment.
+But why do we care about these numbers? We know that due to coronal mass ejections form the sun, as well as interstellar activities, Earth's magnetic field and ionosphere can be significantly disrupted, where as majority of satellites are featured in Low Earth Orbit, these fluctuations also cause a significant disruption to these satellites, where infrastructure on the ground in the modern era rely on an ever growing reliance on space infrastructure, particularly with Communications, Internet and Global Navigation Systems. As such, with expectations of increased solar activity, these satellites are at a significant risk of failures, where we have already seen that with failures such as Telstra in Australia due to outdated technology (July) [3]. So it is essential to be able measure changes in such parameters to help improve the dated infrastructure in space at the moment.
 
 However, before going further we have to clear up a misconceptions often had, about such space weather measurement devices. We can't prevent space weather events from damaging this infrastructure. Infrastructure that our world relies on is already in space, and if we measure large fluctuations with our space weather payloads, it is likely that the damage has been caused to satellites already. So what can we do? 
 
@@ -34,8 +33,7 @@ Simulated_Current_Telemetry --> Used to develop predicted current profiles along
 Other telemetry data
 
 
-
-
 # References
 [1] R. N. DeWitt, D. Duston, and A. K. Hyder, Eds., The Behavior of Systems in the Space Environment. Dordrecht, Netherlands: Kluwer Academic Publishers, 1993. doi: 10.1007/978-94-011-2048-7.
-[2] K. Ainsworth and K. Silver, “Telstra outage caused by failure to prioritise well-known network vulnerabilities,” ABC News, Sep. 2, 2026.
+[2] S. Aggarwal, A. Dempster, and J. Held, “Design considerations for a passive electrodynamic tether,” Advances in Space Research, vol. 77, no. 9, pp. 9127–9147, May 2026, doi: 10.1016/j.asr.2026.02.097.
+[3] K. Ainsworth and K. Silver, “Telstra outage caused by failure to prioritise well-known network vulnerabilities,” ABC News, Sep. 2, 2026.
