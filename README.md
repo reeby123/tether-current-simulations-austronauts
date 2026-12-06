@@ -21,7 +21,9 @@ In addition to the space weather measurement capabilities the EDT is known to pr
 Hence, this repository aims to provide a simulation environment to explore the EDT's electrical and orbital behavior to support development, integration and verification of the tether alongside other satellite subsystems. However, it is to note that the simulations as an engineering approximation rather than an exact representation of in orbit behavior with their primary purpose being to evaluate system interactions, inform design decisions and verify intended tether functionality.
 
 ## Current Capabilities
-The key functionalities of current simulations were developed base of off results from the team at the PreMIC10 competition for a novel active electrodynamic tether simulation for orbital debris avoidance, where the concept placed 3rd out of the international range of selected finalists. 
+The key functionalities of current simulations were developed base of off results from the team at the PreMIC10 competition for a novel active electrodynamic tether simulation for orbital debris avoidance, where the concept placed 3rd out of the international range of selected finalists. The initial code for this was under the directory /MIC_results/ where files under directory are able to determine current along the length of the tether, where using magnetic field points throughout a propagated orbit, the force applied to the satellite could be determined. Directory simply shows the code used for redundancy as well as results of the team from the MIC competition. 
+
+Current capabilities have expanded significantly beyond this, as shown in Figure 2, where beyond just the Excel spreadsheets in the MIC_results directory, it is now demonstrated in its own simulation interface, which is much more aesthetically pleasing, but beyond that also solves significantly quicker too! Current capabilities available,
 
 ## Key Files
 TetherSimMain.py --> Main run file input tether properties and satellite properties, determines orbital deflection, current profiles of tether etc. 
