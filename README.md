@@ -20,7 +20,7 @@ In addition to the space weather measurement capabilities the EDT is known to pr
 
 Hence, this repository aims to provide a simulation environment to explore the EDT's electrical and orbital behavior to support development, integration and verification of the tether alongside other satellite subsystems. However, it is to note that the simulations as an engineering approximation rather than an exact representation of in orbit behavior with their primary purpose being to evaluate system interactions, inform design decisions and verify intended tether functionality.
 
-## Key Capabilities
+## Current Capabilities
 The key functionalities of current simulations were developed base of off results from the team at the PreMIC10 competition for a novel active electrodynamic tether simulation for orbital debris avoidance, where the concept placed 3rd out of the international range of selected finalists. 
 
 ## Key Files
