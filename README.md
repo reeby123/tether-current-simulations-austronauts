@@ -38,7 +38,14 @@ Current capabilities have expanded significantly beyond this, as shown in Figure
 </p>
 Figure 2: Electrodynamic Tether Electromagnetic and Mechanical Interaction Console
 
-## Key Files
+## Usage
+Simply follow the steps in `SETUP.md` to install the necessary requirements onto computer as well as receiving the repository itself too. It is said to be possible using a native Macbook environment, however features slightly more difficult on Windows, where it requires installment of a Linux Ubuntu environment. Not too worry! It is quite easy to setup, and is detailed also in `SETUP.md`. Despite this, MacBook has observed some relatively poor performance compared to a Linux environment on a Windows, so wherever possible use such (however likely a CPU bottleneck). 
+
+Once installed, direct to the installed repository directory on the environment and simply run 
+
+
+`requirements_noversions.txt`
+
 TetherSimMain.py --> Main run file input tether properties and satellite properties, determines orbital deflection, current profiles of tether etc. 
 
 Physics/tether_current_determination.py --> current models for EDT, to be iterated on as progress appears
@@ -50,5 +57,7 @@ Other telemetry data
 
 # References
 [1] R. N. DeWitt, D. Duston, and A. K. Hyder, Eds., The Behavior of Systems in the Space Environment. Dordrecht, Netherlands: Kluwer Academic Publishers, 1993. doi: 10.1007/978-94-011-2048-7.
+
 [2] S. Aggarwal, A. Dempster, and J. Held, “Design considerations for a passive electrodynamic tether,” Advances in Space Research, vol. 77, no. 9, pp. 9127–9147, May 2026, doi: 10.1016/j.asr.2026.02.097.
+
 [3] K. Ainsworth and K. Silver, “Telstra outage caused by failure to prioritise well-known network vulnerabilities,” ABC News, Sep. 2, 2026.
