@@ -48,30 +48,30 @@ Once installed, direct to the installed repository directory (making sure you ar
 This should open up the environment demonstrated in Figure 2. (Make take some time to display on initial run, however subsequent will be quicker)
 
 A number of options are available namely, for the mechanical side of things
-* 'tether length (m)' - the length of intended tether deployed from satellite in metres
-* 'tether diameter (m)' - diameter of intended tether
-* 'Material' - dropdown of implemented materials (aluminium and copper)
-* 'Density (kg/m^3)' - Customizable Density of material in kg/m^3
-* 'Young's Modulus (Pa)' - Customisable Elastic Modulus of material in Pa
-* 'Main satellite mass (kg)' - Mass of the main satellite
-* 'End mass (nadir) (kg)' - Mass of the endmass deployed nadir to provide tether tension
+* `tether length (m)` - the length of intended tether deployed from satellite in metres
+* `tether diameter (m)` - diameter of intended tether
+* `Material` - dropdown of implemented materials (aluminium and copper)
+* `Density (kg/m^3)` - Customizable Density of material in kg/m^3
+* `Young's Modulus (Pa)` - Customisable Elastic Modulus of material in Pa
+* `Main satellite mass (kg)` - Mass of the main satellite
+* `End mass (nadir) (kg)` - Mass of the endmass deployed nadir to provide tether tension
 These mechanical properties provide essential data for response of tether under dynamic conditions, as well as properties it is defaulted to throughout orbit. Some of these properties are identified by pressing the Properties button, detailed in the console.
 
 Further, orbit is currently fixed at a 628km altitude 97.9 degree SSO, however future iterations intend to provide customisable orbit propagation, where current capabilities set,
-* 'duration (h)' - duration of satellite trajectory to be analysed (most effective solver is completion of 1 orbit - 1.5 hours approx)
-* 'Orbit time step (s)' - for IV analysis, timestep/frequency at which voltage bias is applied. Make sure to avoid natural frequencies of tether, detailed in Properties to prevent violent harmonic responses
-* 'Orbit propagation step (s)' - step size for positional data for between orbit points. Interpolated to same time step as 'orbit time step' to reduce computation cost. Increase for quicker solve, but lower accuracy.
-* 'IRI/WMM lookup interval (s)' - step size for environmental data between orbit points. Similarly interpolated to same time step as 'orbit time step' to reduce computational cost.
+* `duration (h)` - duration of satellite trajectory to be analysed (most effective solver is completion of 1 orbit - 1.5 hours approx)
+* `Orbit time step (s)` - for IV analysis, timestep/frequency at which voltage bias is applied. Make sure to avoid natural frequencies of tether, detailed in Properties to prevent violent harmonic responses
+* `Orbit propagation step (s)` - step size for positional data for between orbit points. Interpolated to same time step as 'orbit time step' to reduce computation cost. Increase for quicker solve, but lower accuracy.
+* `IRI/WMM lookup interval (s)` - step size for environmental data between orbit points. Similarly interpolated to same time step as 'orbit time step' to reduce computational cost.
 
 Electrical capabilities are currently limited to applying bias sweeps to tether, where this is fixed throughout an orbit. However proposal to add additional control mechanism to enable propulsive/deorbiting control not implemented, however should follow a similar framework proposed in MIC. These bias capabilities feature:
-* 'Sweep minimum voltage (V)' - Minimum Voltage of sweep 
-* 'Sweep maximumum voltage (V)' - Maximumum Voltage of sweep
-* 'Bias waveform' - dropdown of shape of voltage sweep (sawtooth, triangle and sine). Ideally sawtooth to receive best IV curve behaviour
-* 'Sweep points' - points of bias at which current is measured
+* `Sweep minimum voltage (V)` - Minimum Voltage of sweep 
+* `Sweep maximumum voltage (V)` - Maximumum Voltage of sweep
+* `Bias waveform` - dropdown of shape of voltage sweep (sawtooth, triangle and sine). Ideally sawtooth to receive best IV curve behaviour
+* `Sweep points` - points of bias at which current is measured
 
 A number of animation functions are available, however updates are to be made to that in future iterations of this software as it currently doesn't demonstrate correct results. 
 
-Finally, tether is assumed to have deployed at the exact center of mass of the satellite for 'Tether attachment below CoM (m) = 0.0', where this is known to not be true as tether is deployed slightly offset from this, where this can be varied depending offset of the base of the satellite from center of mass of satellite (along the z-axis strictly). 
+Finally, tether is assumed to have deployed at the exact center of mass of the satellite for `Tether attachment below CoM (m) = 0.0`, where this is known to not be true as tether is deployed slightly offset from this, where this can be varied depending offset of the base of the satellite from center of mass of satellite (along the z-axis strictly). 
 
 ## Interpret Results
 
