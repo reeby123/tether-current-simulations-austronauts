@@ -41,19 +41,57 @@ Figure 2: Electrodynamic Tether Electromagnetic and Mechanical Interaction Conso
 ## Usage
 Simply follow the steps in `SETUP.md` to install the necessary requirements onto computer as well as receiving the repository itself too. It is said to be possible using a native Macbook environment, however features slightly more difficult on Windows, where it requires installment of a Linux Ubuntu environment. Not too worry! It is quite easy to setup, and is detailed also in `SETUP.md`. Despite this, MacBook has observed some relatively poor performance compared to a Linux environment on a Windows, so wherever possible use such (however likely a CPU bottleneck). 
 
-Once installed, direct to the installed repository directory on the environment and simply run 
+Once installed, direct to the installed repository directory (making sure you are on the correct environment setup using conda) and simply run 
 
+`python tether_visualiser.py`
 
-`requirements_noversions.txt`
+This should open up the environment demonstrated in Figure 2. (Make take some time to display on initial run, however subsequent will be quicker)
 
-TetherSimMain.py --> Main run file input tether properties and satellite properties, determines orbital deflection, current profiles of tether etc. 
+A number of options are available namely, for the mechanical side of things
+* 'tether length (m)' - the length of intended tether deployed from satellite in metres
+* 'tether diameter (m)' - diameter of intended tether
+* 'Material' - dropdown of implemented materials (aluminium and copper)
+* 'Density (kg/m^3)' - Customizable Density of material in kg/m^3
+* 'Young's Modulus (Pa)' - Customisable Elastic Modulus of material in Pa
+* 'Main satellite mass (kg)' - Mass of the main satellite
+* 'End mass (nadir) (kg)' - Mass of the endmass deployed nadir to provide tether tension
+These mechanical properties provide essential data for response of tether under dynamic conditions, as well as properties it is defaulted to throughout orbit. Some of these properties are identified by pressing the Properties button, detailed in the console.
 
-Physics/tether_current_determination.py --> current models for EDT, to be iterated on as progress appears
+Further, orbit is currently fixed at a 628km altitude 97.9 degree SSO, however future iterations intend to provide customisable orbit propagation, where current capabilities set,
+* 'duration (h)' - duration of satellite trajectory to be analysed (most effective solver is completion of 1 orbit - 1.5 hours approx)
+* 'Orbit time step (s)' - for IV analysis, timestep/frequency at which voltage bias is applied. Make sure to avoid natural frequencies of tether, detailed in Properties to prevent violent harmonic responses
+* 'Orbit propagation step (s)' - step size for positional data for between orbit points. Interpolated to same time step as 'orbit time step' to reduce computation cost. Increase for quicker solve, but lower accuracy.
+* 'IRI/WMM lookup interval (s)' - step size for environmental data between orbit points. Similarly interpolated to same time step as 'orbit time step' to reduce computational cost.
 
-Simulated_Current_Telemetry --> Used to develop predicted current profiles along tethers length. Input to plot_tether_current_profiles.m
+Electrical capabilities are currently limited to applying bias sweeps to tether, where this is fixed throughout an orbit. However proposal to add additional control mechanism to enable propulsive/deorbiting control not implemented, however should follow a similar framework proposed in MIC. These bias capabilities feature:
+* 'Sweep minimum voltage (V)' - Minimum Voltage of sweep 
+* 'Sweep maximumum voltage (V)' - Maximumum Voltage of sweep
+* 'Bias waveform' - dropdown of shape of voltage sweep (sawtooth, triangle and sine). Ideally sawtooth to receive best IV curve behaviour
+* 'Sweep points' - points of bias at which current is measured
 
-Other telemetry data
+A number of animation functions are available, however updates are to be made to that in future iterations of this software as it currently doesn't demonstrate correct results. 
 
+Finally, tether is assumed to have deployed at the exact center of mass of the satellite for 'Tether attachment below CoM (m) = 0.0', where this is known to not be true as tether is deployed slightly offset from this, where this can be varied depending offset of the base of the satellite from center of mass of satellite (along the z-axis strictly). 
+
+## Interpret Results
+
+Note most of these graphs are only able to feature data for a certain orbit point/bias, hence sliders at the top can be moved to account for this. Should correspond to points along bias and orbit assigned
+
+Forces section describe the force per unit length along length of tether, and the total force throughout the orbit for each orbit point and bias. It describes each in the along track and cross track directions, where based on cross product of force function it is known that there is no known vertical force component. 
+
+Current sections describes the varying current along the length of the tether, describing how they change for each orbit point and corresponding bias.
+
+ADCS Torque section describes the resulting torque from the along track and cross track forces (induced pitch and roll respectively) for each bias and orbit point. This torque is to be accounted for by ADCS systems.
+
+IV Curves section plot resultant IV curve from the voltage bias sweep and observes it for each orbit point.
+
+Animation display the dynamic response of the tether from these applied forces --> currently in development.
+
+Positions describe positional trajectory of satellite. 
+
+Environment describes the key local environmental properties, as well as resulting tether potentials such as electromotive force and floating potential.
+
+If needed, further help can be provided directly through the console, typing in 'help'
 
 # References
 [1] R. N. DeWitt, D. Duston, and A. K. Hyder, Eds., The Behavior of Systems in the Space Environment. Dordrecht, Netherlands: Kluwer Academic Publishers, 1993. doi: 10.1007/978-94-011-2048-7.
