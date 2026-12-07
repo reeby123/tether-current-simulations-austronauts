@@ -77,21 +77,14 @@ Finally, tether is assumed to have deployed at the exact center of mass of the s
 
 Note most of these graphs are only able to feature data for a certain orbit point/bias, hence sliders at the top can be moved to account for this. Should correspond to points along bias and orbit assigned
 
-Forces section describe the force per unit length along length of tether, and the total force throughout the orbit for each orbit point and bias. It describes each in the along track and cross track directions, where based on cross product of force function it is known that there is no known vertical force component. 
-
-Current sections describes the varying current along the length of the tether, describing how they change for each orbit point and corresponding bias.
-
-ADCS Torque section describes the resulting torque from the along track and cross track forces (induced pitch and roll respectively) for each bias and orbit point. This torque is to be accounted for by ADCS systems.
-
-IV Curves section plot resultant IV curve from the voltage bias sweep and observes it for each orbit point.
-
-Animation display the dynamic response of the tether from these applied forces --> currently in development.
-
-Positions describe positional trajectory of satellite. 
-
-Environment describes the key local environmental properties, as well as resulting tether potentials such as electromotive force and floating potential.
-
-If needed, further help can be provided directly through the console, typing in 'help'
+* Forces section describe the force per unit length along length of tether, and the total force throughout the orbit for each orbit point and bias. It describes each in the along track and cross track directions, where based on cross product of force function it is known that there is no known vertical force component. 
+* Current sections describes the varying current along the length of the tether, describing how they change for each orbit point and corresponding bias.
+* ADCS Torque section describes the resulting torque from the along track and cross track forces (induced pitch and roll respectively) for each bias and orbit point. This torque is to be accounted for by ADCS systems.
+* IV Curves section plot resultant IV curve from the voltage bias sweep and observes it for each orbit point.
+* Animation display the dynamic response of the tether from these applied forces --> currently in development.
+* Positions describe positional trajectory of satellite. 
+* Environment describes the key local environmental properties, as well as resulting tether potentials such as electromotive force and floating potential.
+* If needed, further help can be provided directly through the console, typing in 'help'
 
 # References
 [1] R. N. DeWitt, D. Duston, and A. K. Hyder, Eds., The Behavior of Systems in the Space Environment. Dordrecht, Netherlands: Kluwer Academic Publishers, 1993. doi: 10.1007/978-94-011-2048-7.
