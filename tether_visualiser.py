@@ -19,6 +19,9 @@ and in the tabs on the right:
     Environment  plasma density/temperature, magnetic field, EMF, and the ion composition (with the
                  equivalent ion mass) along the orbit; the plots scroll vertically
 
+Orbit: circular, altitude 100 to 1000 km. Orbit type 'sso' (sun-synchronous) computes the inclination from the
+altitude; 'custom' uses the inclination you enter (typing an inclination switches the type to custom).
+
 Animation axis convention: x = along-track (+ = direction of travel), y = cross-track
 (+ = left of travel), z = up, away from the Earth's surface (right-handed).
 
@@ -31,6 +34,7 @@ This file holds the GUI only. The physics lives in the tether_mechanics package:
     tether_mechanics/
         config.py        mission setup and model switches
         params.py        Params dataclass and apply_param
+        orbit_elements.py  altitude / inclination / orbit type -> orbital elements (sun-synchronous inclination)
         orbit.py         orbit propagation, plasma and magnetic field
         forces.py        Lorentz force per metre, current profile, along/cross-track components
         integration.py   force-point quadrature, vector totals, bias-sweep averages
@@ -77,6 +81,7 @@ from Tether_Data_Sim import (
 
 from tether_mechanics import (
     config, Params, PARAM_INFO, SETUP_ORDER, apply_param,
+    semi_major_axis_m, effective_inclination_deg,
     run_engine, run_vibration, tether_current_profiles,
     mean_force_per_metre, end_mass_force_per_metre,
     adcs_restoring_torque, adcs_summary_lines,
@@ -221,12 +226,12 @@ class ParamsPanel(QtWidgets.QWidget):
     GROUPS = [
         ("Tether", ["length", "diameter", "material", "density", "youngs"]),
         ("Masses", ["sat_mass", "end_mass"]),
-        ("Orbit", ["duration_h", "step_s", "prop_s", "lookup_s"]),
+        ("Orbit", ["altitude_km", "orbit_type", "inclination_deg", "duration_h", "step_s", "prop_s", "lookup_s"]),
         ("Bias sweep (forces)", ["vmin", "vmax", "vsteps", "points"]),
         ("Vibration animation", ["damping", "anim_sweeps", "waveform", "mean_force"]),
         ("ADCS torque", ["attach_offset"]),
     ]
-    CHOICES = {"material": ["aluminium", "copper", "other"],
+    CHOICES = {"material": ["aluminium", "copper", "other"], "orbit_type": ["sso", "custom"],
                "waveform": ["sawtooth", "triangle", "sine"], "mean_force": ["no", "yes"]}
 
     def __init__(self, win):
@@ -285,7 +290,7 @@ class ParamsPanel(QtWidgets.QWidget):
             if isinstance(w, QtWidgets.QComboBox):
                 idx = w.findText(str(val))
                 w.setCurrentIndex(idx if idx >= 0 else w.findText("other"))
-            elif not w.hasFocus():
+            elif not (w.hasFocus() and w.isModified()):      # never overwrite text being typed
                 w.setText(val if isinstance(val, str) else f"{val:g}")
             w.setStyleSheet("")
 
@@ -1470,7 +1475,9 @@ Commands
 
 Input names
   length diameter sat_mass end_mass material density youngs
-  duration_h step_s prop_s lookup_s vmin vmax vsteps points
+  altitude_km orbit_type inclination_deg duration_h step_s prop_s lookup_s vmin vmax vsteps points
+  (Orbit: circular, altitude_km from 100 to 1000. orbit_type sso = sun-synchronous, inclination computed from
+  the altitude; orbit_type custom = use inclination_deg. Setting inclination_deg switches the type to custom.)
   (prop_s = orbit propagation step; if larger than step_s the orbit is propagated at prop_s and
   interpolated onto the step_s grid, which makes small step_s values much cheaper.)
   (lookup_s = seconds between IRI/WMM lookups; values in between are interpolated. Set it equal to
@@ -1580,7 +1587,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_stale()
 
     RUN_FIELDS = ("length", "diameter", "sat_mass", "end_mass", "material", "density", "youngs",
-                  "duration_h", "step_s", "prop_s", "lookup_s", "vmin", "vmax", "vsteps", "points")
+                  "altitude_km", "orbit_type", "inclination_deg", "duration_h", "step_s", "prop_s", "lookup_s", "vmin", "vmax", "vsteps", "points")
 
     def update_stale(self):
         if self.results is None:
@@ -1591,7 +1598,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if changed:
             self.panel.set_stale("Inputs changed since the last Run: the Forces, Positions and Environment "
                                  "tabs show the old results. Press Run to update (fast unless duration or "
-                                 "time step changed). Animate always uses the current inputs.")
+                                 "orbit or time step changed). Animate uses the current tether inputs.")
         else:
             self.panel.set_stale("")
 
@@ -1709,6 +1716,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.console.write(apply_param(self.params, key, text), GREEN)
                 if key == "material" and self.params.material not in MATERIALS:
                     self.wizard[1:1] = ["density", "youngs"]
+                if key == "orbit_type" and self.params.orbit_type == "custom":
+                    self.wizard[1:1] = ["inclination_deg"]
             except ValueError as e:
                 self.console.write(f"Error: {e}  (try again)", RED)
                 return
@@ -1719,7 +1728,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def cmd_props(self):
         p = self.params
         m = tether_modal_analysis(p.sat_mass, p.end_mass, p.length, p.diameter / 2.0,
-                                  p.density, p.youngs, config.INIT_ORBIT[0], n_modes=5)
+                                  p.density, p.youngs, semi_major_axis_m(p), n_modes=5)
         c = self.console
         c.write(f"Tether: {p.material}, {p.length:g} m, {p.diameter * 1e3:g} mm diameter")
         c.write(f"  linear density mu      = {m['mu_kg_m']:.4g} kg/m")
@@ -1737,7 +1746,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if p.step_s > p.duration_h * 3600:
             raise ValueError("time step is longer than the duration")
         self.console.write(f"Running: {p.length:g} m {p.material} tether, {p.sat_mass:g} kg satellite, "
-                           f"{p.end_mass:g} kg end mass, {p.duration_h:g} h in {p.step_s:g} s steps, "
+                           f"{p.end_mass:g} kg end mass, {p.altitude_km:g} km orbit at "
+                           f"{effective_inclination_deg(p):.2f} deg ({p.orbit_type}), "
+                           f"{p.duration_h:g} h in {p.step_s:g} s steps, "
                            f"bias {p.vmin:g} to {p.vmax:g} V ({p.vsteps} pts)", MUTED)
         self.worker = Worker(replace(p), self.cache)
         self.worker.log.connect(lambda s: self.console.write(s, MUTED))

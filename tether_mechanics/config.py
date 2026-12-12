@@ -8,13 +8,13 @@ the outside before a run, e.g.  config.ATTENUATE_CURRENT = False
 import os
 from datetime import datetime
 
-from Tether_Data_Sim import Earth_Rad, OUTPUT_DIR
+from Tether_Data_Sim import OUTPUT_DIR
 
 # ----------------------------------------------------------------------------
-# Fixed mission setup (same as Tether_Data_Sim.py / TetherSimMain.py)
+# Mission setup. The orbit itself (altitude, inclination, type) is set by the run parameters; see orbit_elements.py
 # ----------------------------------------------------------------------------
-INIT_ALT = 628e3
-INIT_ORBIT = [Earth_Rad + INIT_ALT, 0, 97.9, 0, 0, 0]
+ALT_MIN_KM = 100.0           # altitude range covered by the ion composition table and the plasma models
+ALT_MAX_KM = 1000.0
 INIT_TIME = datetime(2026, 1, 1, 0, 0, 0)
 EXPORT_CSV = "Visualiser_Force_Export.csv"
 IV_EXPORT_DIR = os.path.join(OUTPUT_DIR, "iv_curves")      # one iv_curve_point_*.csv per orbit point

@@ -25,9 +25,9 @@ from Physics.FinalTetherCurrentModels.tether_current_determination import (
     get_motional_emf,
     oml_tether_current,
 )
-from Tether_Data_Sim import tether_modal_analysis
+from Tether_Data_Sim import Earth_Rad, tether_modal_analysis
 
-from . import config
+from .forces import current_profile
 from .utils import scalar
 
 N_MAX_NODES = 20000          # upper limit on the number of string nodes
@@ -101,47 +101,18 @@ def string_discretisation(L, c0, f_mod, anim_time, n_max=N_MAX_NODES):
     return SimpleNamespace(N=N, dx=dx, dt=dt, nsteps=nsteps, stride=stride, under_resolved=under_resolved)
 
 
-
-def current_table(pt, V_emf, L, radius, alt_km, vmin, vmax, N, n_tab=N_TABLE):
-    """Current along the tether for n_tab biases between vmin and vmax.
-
-    Uses the updated OML current model with altitude-dependent
-    equivalent ion mass.
-
-    Returns:
-        V_tab: Bias voltage array
-        I_tab: Current distribution for each bias
-        s_grid: Spatial grid along the tether
-    """
+def current_table(pt, V_emf, L, radius, vmin, vmax, N, n_tab=N_TABLE):
+    """Current along the tether for n_tab biases between vmin and vmax, so the time loop never calls
+    the OML model. Returns (V_tab, I_tab, s_grid) with I_tab[k, n] = current (A) at s_grid[n] for V_tab[k]."""
+    alt = scalar(pt.alt)                                   # km, sets the equivalent ion mass
     V_tab = np.linspace(vmin, vmax, n_tab)
     s_grid = np.linspace(0.0, L, N)
     I_tab = np.zeros((n_tab, N))
-
     for k, Vb in enumerate(V_tab):
-
-        result = oml_tether_current(
-            Vb,
-            pt.ne,
-            pt.Te,
-            0,                  # Plasma potential
-            V_emf,
-            L,
-            radius,
-            alt_km
-        )
-
-        # Seventh return value: current distribution along tether
-        I_profile = np.asarray(result[-1], dtype=float)
-
-        # Interpolate onto vibration simulation spatial grid
-        s_profile = np.linspace(0.0, L, len(I_profile))
-
-        I_tab[k] = np.interp(
-            s_grid,
-            s_profile,
-            I_profile
-        )
-
+        out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, L, radius, alt)
+        prof = current_profile(out)
+        s_prof = np.linspace(0.0, L, prof.size)          # evenly spaced along the tether, any length
+        I_tab[k] = np.interp(s_grid, s_prof, prof)
     return V_tab, I_tab, s_grid
 
 
@@ -212,7 +183,7 @@ def run_vibration(r, i, a, log=print, progress=lambda pct: None):
         raise ValueError("no force data at this orbit point (zero motional EMF).")
     L = a.length
     modal = tether_modal_analysis(a.sat_mass, a.end_mass, L, a.diameter / 2.0,
-                                  a.density, a.youngs, config.INIT_ORBIT[0], n_modes=3)
+                                  a.density, a.youngs, Earth_Rad + scalar(pt.alt) * 1e3, n_modes=3)
     T, mu, c0, f1 = modal["tension_N"], modal["mu_kg_m"], modal["wave_speed_mps"], modal["f_transverse_Hz"][0]
     f_mod = 1.0 / a.step_s                      # one full bias sweep per orbit time step
     anim_time = a.anim_sweeps * a.step_s
@@ -226,18 +197,7 @@ def run_vibration(r, i, a, log=print, progress=lambda pct: None):
     log(f"Vibration at orbit point {i + 1}: {N} nodes, dt = {dt * 1e3:.2f} ms, {nsteps} steps; "
         f"T = {T:.3g} N, wave speed {c0:.3g} m/s, f1 = {f1:.3g} Hz")
 
-    alt_km = scalar(e["alt_km"][i])
-
-    V_tab, I_tab, s_grid = current_table(
-        pt,
-        V_emf_i,
-        L,
-        a.diameter / 2.0,
-        alt_km,
-        a.vmin,
-        a.vmax,
-        N
-    )
+    V_tab, I_tab, s_grid = current_table(pt, V_emf_i, L, a.diameter / 2.0, a.vmin, a.vmax, N)
     row_at = current_row_interpolator(I_tab, a.vmin, a.vmax)
     I_mean = cycle_mean_current(row_at, a.waveform, a.vmin, a.vmax, f_mod)
     keep_mean = a.mean_force == "yes"

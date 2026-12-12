@@ -12,18 +12,24 @@ from Physics.FinalTetherCurrentModels.iri_wmm_determination import (
     get_iri_parameters,
     get_wmm_parameters,
 )
-from Tether_Data_Sim import Earth_Mass, Earth_G, orbit_velocity_directions
+from Tether_Data_Sim import orbit_velocity_directions
 
 from . import config
+from .orbit_elements import (
+    initial_orbit_elements, orbital_speed_mps, orbit_cache_key, effective_inclination_deg,
+)
 from .utils import scalar
 
 
 def build_orbit_cache(p, log, progress):
     """Propagate the orbit and look up the plasma and magnetic field along it.
     IRI and WMM are evaluated on a coarse grid of orbit points and interpolated in between.
-    None of this depends on the tether, so it is reused unless duration or time step change."""
-    orbital_velo = np.sqrt(Earth_G * Earth_Mass / config.INIT_ORBIT[0])
-    sim = TetherSim(list(config.INIT_ORBIT), config.INIT_TIME, p.sat_mass, p.length, p.diameter, 0, orbital_velo)
+    None of this depends on the tether, so it is reused unless the orbit or the time grid change."""
+    orbit = initial_orbit_elements(p)
+    orbital_velo = orbital_speed_mps(orbit[0])
+    log(f"Orbit: circular, {p.altitude_km:g} km altitude, inclination {effective_inclination_deg(p):.2f} deg "
+        f"({'sun-synchronous' if p.orbit_type == 'sso' else 'custom'}), speed {orbital_velo:.1f} m/s")
+    sim = TetherSim(list(orbit), config.INIT_TIME, p.sat_mass, p.length, p.diameter, 0, orbital_velo)
     # No tether-current feedback into the orbit: pure two-body motion (as in Tether_Data_Sim.py)
     sim.CurrentCalc.calculate = lambda *a, **k: (0.0, 0.0, 0.0, 0.0, 0.0, np.array([0.0]))
 
@@ -99,4 +105,4 @@ def build_orbit_cache(p, log, progress):
             v_north=speed * dll[0] / norm, v_east=speed * dll[1] / norm,
             ne=ne_all[i], Te=Te_all[i], Ti=Ti_all[i], Bn=Bn_all[i], Be=Be_all[i], Bd=Bd_all[i],
         ))
-    return SimpleNamespace(key=(p.duration_h, p.step_s, p.prop_s, p.lookup_s), pts=pts)
+    return SimpleNamespace(key=orbit_cache_key(p), pts=pts)

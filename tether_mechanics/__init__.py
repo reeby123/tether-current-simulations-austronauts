@@ -3,6 +3,7 @@ tether_mechanics: the physics of the tether, with no GUI code.
 
     config        mission setup and model switches
     params        Params dataclass and apply_param
+    orbit_elements  altitude / inclination / orbit type -> orbital elements (incl. sun-synchronous inclination)
     orbit         orbit propagation, plasma and magnetic field along it
     forces        Lorentz force per metre, current profile, along/cross-track components
     integration   force-point quadrature, vector totals, bias-sweep averages
@@ -14,6 +15,9 @@ tether_mechanics: the physics of the tether, with no GUI code.
 from . import config
 from .params import Params, PARAM_INFO, SETUP_ORDER, apply_param
 from .utils import scalar, trapezoid
+from .orbit_elements import (
+    sso_inclination_deg, effective_inclination_deg, semi_major_axis_m, initial_orbit_elements, ORBIT_TYPES,
+)
 from .orbit import build_orbit_cache
 from .forces import (
     current_profile, tether_current_profiles, point_forces, iv_limits,

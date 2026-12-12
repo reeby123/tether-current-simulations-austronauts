@@ -14,6 +14,7 @@ from . import config
 from .forces import iv_limits, point_forces
 from .integration import integrate_force_vectors
 from .orbit import build_orbit_cache
+from .orbit_elements import orbit_cache_key
 
 
 def _map_points(jobs, log):
@@ -38,7 +39,7 @@ def _map_points(jobs, log):
 def run_engine(p, cache=None, log=print, progress=lambda pct: None):
     """Evaluate the Lorentz force per metre at p.points locations along the tether for every
     orbit point and every bias voltage. Reuses the orbit cache when it is still valid."""
-    if cache is not None and cache.key == (p.duration_h, p.step_s, p.prop_s, p.lookup_s):
+    if cache is not None and cache.key == orbit_cache_key(p):
         log("Reusing the orbit and environment from the last run (only the forces are recomputed).")
         base = 0.0
     else:
