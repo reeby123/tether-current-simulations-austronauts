@@ -53,9 +53,10 @@ V_MEASURE_MIN = 0.0          # V, lower rail clamp
 V_MEASURE_MAX = 3.3          # V, upper rail clamp
 
 # ---- Plasma analysis settings ------------------------------------------------
-# The ion mass is no longer set here: it is taken from the current model
-# (equivalent_ion_mass() in tether_current_determination.py) so the analysis
-# and the model always use the same value.
+# The ion mass is not set here: it is taken from the current model,
+# equivalent_ion_mass(altitude_km) in tether_current_determination.py, evaluated
+# at the altitude of each orbit point, so the analysis and the model always use
+# the same value (the ion composition changes with altitude).
 SAT_TOL = 1e-3               # fraction of measurable range treated as clipped
 ION_MARGIN_V = 2.0           # ion branch: V <= V_float - this (V)
 ESAT_MARGIN_V = 1.0          # electron sat.: V >= V_plasma + this (V)
@@ -231,7 +232,7 @@ def linfit(x, y):
 def analyze_iv_curve(V, I, area, mi, i_meas_min, i_meas_max):
     """Extract plasma parameters from one I_measure vs V_bias curve. Failed
     steps leave NaN and add a flag to the returned 'flags' list.
-    mi is the ion mass in kg (the model's equivalent ion mass)."""
+    mi is the ion mass in kg (the model's equivalent ion mass at the orbit point's altitude)."""
     r = dict(V_float=np.nan, V_plasma=np.nan, Te_eV=np.nan, Te_fit_R2=np.nan,
              ne_esat=np.nan, ni_isat=np.nan, n_valid=0, flags=[])
 
@@ -395,9 +396,9 @@ def main():
 
     V_plasma = 0  # matches CurrentCalc's fixed plasma potential
 
-    # Plasma-analysis geometry / measurable range (from the same preamp constants)
+    # Plasma-analysis geometry / measurable range (from the same preamp constants).
+    # The equivalent ion mass depends on altitude, so it is evaluated per orbit point below.
     area = 2 * np.pi * tether_radius * tether_length                 # collecting area (m^2)
-    mi = equivalent_ion_mass()   # same equivalent ion mass the current model uses (kg)
     i_meas_max = (V_MEASURE_MAX - V_MEASURE_OFFSET) / V_MEASURE_GAIN  # A
     i_meas_min = (V_MEASURE_MIN - V_MEASURE_OFFSET) / V_MEASURE_GAIN  # A
 
@@ -434,7 +435,7 @@ def main():
         current_writer = csv.writer(current_file)
 
         for i in range(num_points):
-            lat, lon, alt = sim.latlonalts[i]
+            lat, lon, alt = sim.latlonalts[i]          # alt in km, as the IRI/WMM lookups and the current model expect
             orbital_velo_i = sim.velos[i]
             d_latlon_i = dlatlons_checked[i]
 
@@ -451,6 +452,9 @@ def main():
 
             V_emf, _, _, _ = get_motional_emf(v_north, v_east, Bn, Be, Bd, tether_length)
 
+            # Equivalent ion mass at this altitude: the same value the current model uses below
+            mi = equivalent_ion_mass(alt)
+
             # ---- Sweep V_bias at this orbit point ----
             rows = [['V_bias', 'I_endpoint', 'V_measure', 'I_measure']]
             I_measure_sweep = []
@@ -458,7 +462,7 @@ def main():
 
             for V_bias in V_bias_sweep:
                 I_avg, I_e_avg, I_i_avg, I_min, V_float, I_endpoint, I = oml_tether_current(
-                    V_bias, ne_traj, Te_traj, V_plasma, V_emf, tether_length, tether_radius
+                    V_bias, ne_traj, Te_traj, V_plasma, V_emf, tether_length, tether_radius, alt
                 )
                 V_measure = preamp_transfer_function(I_endpoint)
                 I_measure = derive_current_from_voltage(V_measure)

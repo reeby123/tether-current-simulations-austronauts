@@ -12,20 +12,43 @@ from scipy import constants
 from scipy.integrate import cumulative_trapezoid
 from scipy.special import erfcx
 
-# Ion composition used by the current model (single source of truth)
-_AMU = constants.m_p
-ION_MASS = {'O_plus': 16 * _AMU, 'He_plus': 4 * _AMU, 'H_plus': _AMU,
-            'NO_plus': 30 * _AMU, 'O_2plus': 32 * _AMU}
-ION_FRACTION = {'O_plus': 0.75, 'He_plus': 0.05, 'H_plus': 0.2,
-                'NO_plus': 0.0, 'O_2plus': 0.0}
-ION_CHARGE = {'O_plus': 1, 'He_plus': 1, 'H_plus': 1, 'NO_plus': 1, 'O_2plus': 2}
+import numpy as np
+from scipy import constants
 
 
-def equivalent_ion_mass():
-    """Equivalent ion mass (kg) used by oml_tether_current for the ion current."""
-    return sum(ION_FRACTION[k] * np.sqrt(ION_CHARGE[k] ** 3 / ION_MASS[k])
-               for k in ION_MASS) ** (-2)
+def equivalent_ion_mass(altitude_km):
+    amu = constants.m_p
 
+    # Columns: altitude_km, O+, H+, He+, O2+, NO+  (percent)
+    table = np.array([
+        # alt    O+     H+    He+    O2+    NO+
+        [100,     0,     0,     0,    20,    80],
+        [120,     2,     0,     0,    12,    86],
+        [150,    10,     0,     0,    10,    80],
+        [175,    22,     0,     0,    15,    63],
+        [200,    42,     0,     0,    20,    38],
+        [225,    70,     0,     0,    12,    18],
+        [250,    94,     0,     0,     3,     3],
+        [300,    97,     2,     1,     0,     0],
+        [400,    94,     4,     2,     0,     0],
+        [500,    86,    11,     3,     0,     0],
+        [600,    73,    23,     4,     0,     0],
+        [700,    60,    35,     5,     0,     0],
+        [800,    50,    45,     5,     0,     0],
+        [900,    39,    54,     6,     0,     0],
+        [1000,   31,    62,     7,     0,     0],
+    ], dtype=float)
+
+    # Species order matches table columns 1-5
+    ion_mass = np.array([16, 1, 4, 32, 30]) * amu   # O+, H+, He+, O2+, NO+
+    ion_charge = np.array([1, 1, 1, 1, 1])          # all singly ionised
+
+    # Interpolate each species to this altitude, then normalise to fractions
+    alt = np.clip(altitude_km, table[0, 0], table[-1, 0])
+    frac = np.array([np.interp(alt, table[:, 0], table[:, i]) for i in range(1, 6)])
+    frac = frac / frac.sum()
+
+    return float(np.sum(frac * np.sqrt(ion_charge ** 3 / ion_mass)) ** (-2))
 
 def get_motional_emf(v_north, v_east, Bn, Be, Bd, tether_length):
     Bn_T = Bn * 1e-9  
@@ -34,7 +57,7 @@ def get_motional_emf(v_north, v_east, Bn, Be, Bd, tether_length):
     V_emf = tether_length * (-v_east * Bn_T + v_north * Be_T)
     return V_emf, Bn_T, Be_T, Bd_T
 
-def oml_tether_current(V_bias, Ne, Te_K, V_plasma, V_emf, tether_length, tether_radius):
+def oml_tether_current(V_bias, Ne, Te_K, V_plasma, V_emf, tether_length, tether_radius, alt):
 
     ## Constants
     amu = constants.m_p
@@ -42,7 +65,7 @@ def oml_tether_current(V_bias, Ne, Te_K, V_plasma, V_emf, tether_length, tether_
     e   = constants.e
     kB  = constants.k
 
-    mi_eq = equivalent_ion_mass()
+    mi_eq = equivalent_ion_mass(alt)
 
     s = np.linspace(0, tether_length, 100)
     N = len(Ne)

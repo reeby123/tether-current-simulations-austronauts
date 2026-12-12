@@ -16,7 +16,8 @@ and in the tabs on the right:
                  split into x (along-track) and y (cross-track) motion, with a force arrow
                  that flips with the direction of the current
     Positions    where each force point sits (orbit position + tether schematic)
-    Environment  plasma density/temperature, magnetic field, EMF along the orbit
+    Environment  plasma density/temperature, magnetic field, EMF, and the ion composition (with the
+                 equivalent ion mass) along the orbit; the plots scroll vertically
 
 Animation axis convention: x = along-track (+ = direction of travel), y = cross-track
 (+ = left of travel), z = up, away from the Earth's surface (right-handed).
@@ -54,6 +55,7 @@ import traceback
 from dataclasses import replace
 
 import numpy as np
+from scipy import constants
 
 import matplotlib
 matplotlib.use("Qt5Agg")
@@ -68,6 +70,7 @@ from matplotlib.backends.backend_qt5agg import (
 )
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from Physics.FinalTetherCurrentModels.tether_current_determination import equivalent_ion_mass
 from Tether_Data_Sim import (
     OUTPUT_DIR, MATERIALS, SAT_TOL, tether_modal_analysis,
 )
@@ -92,6 +95,38 @@ ACCENT = "#4fa3ff"
 ORANGE = "#ffa14f"
 GREEN = "#5fd38d"
 RED = "#ff6b6b"
+PURPLE = "#c58cff"
+
+ION_COLORS = {"O+": ACCENT, "H+": ORANGE, "He+": GREEN, "O2+": PURPLE, "NO+": RED}
+
+# Ion composition by altitude, for plotting only. This is a copy of the table inside equivalent_ion_mass()
+# in tether_current_determination.py (left untouched there), so keep the two in step if that table changes.
+# Columns: altitude_km, O+, H+, He+, O2+, NO+  (percent)
+ION_SPECIES = ("O+", "H+", "He+", "O2+", "NO+")
+ION_TABLE = np.array([
+    [100,     0,     0,     0,    20,    80],
+    [120,     2,     0,     0,    12,    86],
+    [150,    10,     0,     0,    10,    80],
+    [175,    22,     0,     0,    15,    63],
+    [200,    42,     0,     0,    20,    38],
+    [225,    70,     0,     0,    12,    18],
+    [250,    94,     0,     0,     3,     3],
+    [300,    97,     2,     1,     0,     0],
+    [400,    94,     4,     2,     0,     0],
+    [500,    86,    11,     3,     0,     0],
+    [600,    73,    23,     4,     0,     0],
+    [700,    60,    35,     5,     0,     0],
+    [800,    50,    45,     5,     0,     0],
+    [900,    39,    54,     6,     0,     0],
+    [1000,   31,    62,     7,     0,     0],
+], dtype=float)
+
+
+def ion_fractions(altitude_km):
+    """Fractional composition (O+, H+, He+, O2+, NO+; sums to 1) at an altitude, as equivalent_ion_mass() sees it."""
+    alt = float(np.clip(np.asarray(altitude_km, dtype=float).ravel()[0], ION_TABLE[0, 0], ION_TABLE[-1, 0]))
+    frac = np.array([np.interp(alt, ION_TABLE[:, 0], ION_TABLE[:, i]) for i in range(1, 6)])
+    return frac / frac.sum()
 
 STYLESHEET = f"""
 QWidget {{ background: {BG}; color: {TEXT}; font-size: 10pt; }}
@@ -134,6 +169,13 @@ def style_axes(ax):
 def make_figure():
     fig = Figure(figsize=(8, 6), facecolor=BG, layout="constrained")
     return fig
+
+
+class ScrollableCanvas(FigureCanvas):
+    """Figure canvas that passes the mouse wheel on to the QScrollArea around it."""
+
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 class VibWorker(QtCore.QThread):
@@ -1287,11 +1329,20 @@ class PositionsTab(QtWidgets.QWidget):
 
 
 class EnvironmentTab(QtWidgets.QWidget):
+    """Environment along the orbit. The plots sit in a scroll area (mouse wheel or scroll bar) so that
+    more panels fit than the window is tall: plasma, magnetic field, EMF, then the ion composition."""
+    PLOT_HEIGHT_PX = 1150          # height of the scrolled figure; the window shows part of it
+
     def __init__(self, win):
         super().__init__()
         self.win = win
+        self.ion_cache = None                    # (id(results), fractions, equivalent mass) per orbit point
         self.fig = make_figure()
-        self.canvas = FigureCanvas(self.fig)
+        self.canvas = ScrollableCanvas(self.fig)
+        self.canvas.setMinimumHeight(self.PLOT_HEIGHT_PX)
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(self.canvas)
         self.table = QtWidgets.QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(["Variable", "Value"])
         hdr = self.table.horizontalHeader()
@@ -1301,7 +1352,16 @@ class EnvironmentTab(QtWidgets.QWidget):
         self.table.setMaximumWidth(380)
         lay = QtWidgets.QHBoxLayout(self)
         lay.addWidget(self.table)
-        lay.addWidget(self.canvas, 1)
+        lay.addWidget(self.scroll, 1)
+
+    def ion_data(self, r):
+        """Ion fractions (n_orb, n_species) and equivalent ion mass (in proton masses) at every orbit point."""
+        if self.ion_cache is None or self.ion_cache[0] != id(r):
+            alt = r.env["alt_km"]
+            frac = np.array([ion_fractions(a) for a in alt])
+            mass = np.array([equivalent_ion_mass(a) for a in alt]) / constants.m_p
+            self.ion_cache = (id(r), frac, mass)
+        return self.ion_cache[1], self.ion_cache[2]
 
     def draw(self):
         r = self.win.results
@@ -1313,9 +1373,11 @@ class EnvironmentTab(QtWidgets.QWidget):
             return
         i, _ = self.win.selector.values()
         e, t = r.env, r.t_min
+        frac, mass = self.ion_data(r)
+        gs = self.fig.add_gridspec(4, 2)
 
         def panel(n, title, ylabel):
-            ax = self.fig.add_subplot(3, 2, n)
+            ax = self.fig.add_subplot(gs[(n - 1) // 2, (n - 1) % 2])
             style_axes(ax)
             ax.set_title(title, fontsize=9)
             ax.set_ylabel(ylabel, fontsize=8)
@@ -1346,6 +1408,19 @@ class EnvironmentTab(QtWidgets.QWidget):
         ax = panel(6, "Orbital speed", "m/s")
         ax.plot(t, e["speed"], color=ACCENT)
 
+        # ---- ion composition through the orbit (stacked shares) ----
+        ax = panel(7, "Ion composition at the satellite altitude", "share of ions (%)")
+        ax.stackplot(t, *(100.0 * frac.T), colors=[ION_COLORS[s] for s in ION_SPECIES], labels=list(ION_SPECIES),
+                     alpha=0.9)
+        ax.set_ylim(0, 100)
+        ax.set_xlim(float(t[0]), float(max(t[-1], t[0] + 1e-9)))
+        present = [k for k in range(len(ION_SPECIES)) if np.nanmax(frac[:, k]) >= 0.005]
+        handles, labels = ax.get_legend_handles_labels()
+        ax.legend([handles[k] for k in present], [labels[k] for k in present], fontsize=7, ncol=len(present),
+                  loc="lower center", facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, framealpha=0.85)
+        ax = panel(8, "Equivalent ion mass (as used by the current model)", "m_eq (proton masses)")
+        ax.plot(t, mass, color=ACCENT)
+
         rows = [
             ("Time (UTC)", f"{r.times[i]:%Y-%m-%d %H:%M:%S}"),
             ("Latitude (deg)", f"{e['lat'][i]:.3f}"), ("Longitude (deg)", f"{e['lon'][i]:.3f}"),
@@ -1356,6 +1431,8 @@ class EnvironmentTab(QtWidgets.QWidget):
             ("B down (nT)", f"{e['Bd'][i]:.0f}"), ("|B| (nT)", f"{e['Bmag'][i]:.0f}"),
             ("Motional EMF (V)", f"{e['V_emf'][i]:.3f}"), ("Floating potential (V)", f"{e['V_float'][i]:.3f}"),
         ]
+        rows += [(f"{name} share (%)", f"{100.0 * frac[i, k]:.1f}") for k, name in enumerate(ION_SPECIES)]
+        rows.append(("Equivalent ion mass (m_p)", f"{mass[i]:.2f}"))
         self.table.setRowCount(len(rows))
         for k, (a, b) in enumerate(rows):
             self.table.setItem(k, 0, QtWidgets.QTableWidgetItem(a))
@@ -1405,6 +1482,7 @@ Input names
   The force arrow flips direction (green/red) with the sign of the driving current.
   ADCS input: attach_offset (how far below the satellite centre of mass the tether is attached, m)
   (material: aluminium, copper, or other -> then set density and youngs)
+  Environment tab: scroll down (mouse wheel or scroll bar) for the ion composition and equivalent ion mass.
 """
 
 
@@ -1827,7 +1905,7 @@ class MainWindow(QtWidgets.QMainWindow):
             c.write(f"  P{k + 1:<3}{r.s[k]:>9.2f}{alt[k]:>11.4f}{r.f_mag[i, j, k]:>14.4e}"
                     f"{('-' if np.isnan(d) else f'{d:.2f}'):>15}")
         c.write(f"  total force = {r.F_total[i, j]:.4e} N at {r.F_bearing[i, j]:.2f} deg from true north")
-    
+
     def cmd_summary(self):
         self.need_results()
         r = self.results
@@ -1835,7 +1913,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not np.isfinite(r.F_total).any():
             c.write("No valid force data (zero EMF everywhere?).", RED)
             return
-    
+
         flat = np.nanargmax(r.F_total)
         i, j = np.unravel_index(flat, r.F_total.shape)
         c.write("Summary")
@@ -1845,7 +1923,7 @@ class MainWindow(QtWidgets.QMainWindow):
         c.write(f"  peak force per metre = {np.nanmax(r.f_mag):.4e} N/m")
         c.write(f"  motional EMF range = {np.nanmin(r.env['V_emf']):+.3f} to {np.nanmax(r.env['V_emf']):+.3f} V")
         c.write(f"  electron density   = {np.nanmin(r.env['ne']):.2e} to {np.nanmax(r.env['ne']):.2e} m^-3")
-    
+
         fm = mean_force_per_metre(r)
         fm_len = np.mean(fm, axis=1)  # along tether, per orbit point
         good = np.isfinite(fm_len)
@@ -1869,7 +1947,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     B_perp = np.hypot(scalar(pt.Bn), scalar(pt.Be)) * 1e-9
                     c.write(f"    at s = {s_c[-1]:g} m (tether end) = {B_perp * I_bar[-1]:+.4e} N/m   "
                             f"(at s = 0: {B_perp * I_bar[0]:+.3e})")
-    
+
         # Average end-mass force per unit length over the bias sweep at each orbit
         # point, then report the orbit mean and its one-standard-deviation range.
         f_end = end_mass_force_per_metre(r)  # (n_orb, n_bias), signed N/m
@@ -1881,7 +1959,7 @@ class MainWindow(QtWidgets.QMainWindow):
             where=valid_bias_counts > 0,
         )
         valid_orbit_averages = orbit_averaged_f_end[np.isfinite(orbit_averaged_f_end)]
-    
+
         if valid_orbit_averages.size:
             end_mean = float(np.mean(valid_orbit_averages))
             end_std = float(np.std(valid_orbit_averages))
@@ -1896,7 +1974,6 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         else:
             c.write("  No valid end-mass force-per-unit-length data.")
-    
 
     def cmd_export(self):
         self.need_results()

@@ -34,20 +34,22 @@ def current_profile(out):
 
 def tether_current_profiles(r, i, V_list=None):
     """Current along the tether that the force model uses at orbit point i, for each bias in V_list
-    (default: the whole sweep). It repeats the oml_tether_current call made in run_engine with the inputs
-    of that run, so it reproduces the profile the forces were computed from (uniform and equal to the
-    endpoint current when config.ATTENUATE_CURRENT is False).
+    (default: the whole sweep). It repeats the oml_tether_current call made in point_forces with the inputs
+    of that run (including the altitude of the orbit point, which sets the equivalent ion mass), so it
+    reproduces the profile the forces were computed from (uniform and equal to the endpoint current when
+    config.ATTENUATE_CURRENT is False).
     Returns (s, I, I_end): positions along the tether (m), I[j, k] = current (A) at s[k] for bias j,
     and the endpoint current for each bias. Returns None where there is no current (zero motional EMF)."""
     p = r.p
     pt = r.cache.pts[i]
     radius = p.diameter / 2.0
+    alt = scalar(pt.alt)                            # km, as equivalent_ion_mass expects
     V_emf = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)[0]
     V_list = r.V_bias if V_list is None else np.atleast_1d(V_list)
     prof, end = [], []
     try:
         for Vb in V_list:
-            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius)
+            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius, alt)
             prof.append(current_profile(out))
             end.append(scalar(out[5]))
     except UnboundLocalError:                       # the model returns nothing when the EMF is zero
@@ -104,6 +106,7 @@ def point_forces(args):
     then |I| x (that result), with the direction flipped for negative current."""
     i, pt, p, V_bias = args
     radius = p.diameter / 2.0
+    alt = scalar(pt.alt)                              # km, as equivalent_ion_mass expects
     n_pts, n_v = p.points, len(V_bias)
     s_pts = (np.arange(n_pts) + 0.5) * p.length / n_pts
     V_emf, _, _, _ = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)
@@ -120,7 +123,7 @@ def point_forces(args):
 
     try:
         for j, Vb in enumerate(V_bias):
-            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius)
+            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius, alt)
             I = current_profile(out)
             res.iv_Iend[j] = scalar(out[5])
             res.iv_I[j] = (derive_current_from_voltage(preamp_transfer_function(res.iv_Iend[j]))
