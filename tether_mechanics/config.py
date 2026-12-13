@@ -25,7 +25,9 @@ ATTENUATE_CURRENT = True
 
 # False: the measured I-V current is the endpoint current itself (no preamp clamp, nothing cut off).
 # True:  pass it through the preamp model of Tether_Data_Sim.py, which clamps it to the rails
-#        (about -5 to +6 mA), so the top of each sweep is flattened.
+#        (about -5 to +6 mA in the instrument's own sign convention, positive DOWN the tether), so the top of
+#        each sweep is flattened. The package's current convention is positive UP the tether; forces.py
+#        converts at the preamp.
 PREAMP_CLIPPING = False
 
 # Which end of the model's current profile the satellite is at. 'L': the s = L end, where the current model

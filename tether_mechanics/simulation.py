@@ -61,8 +61,8 @@ def run_engine(p, cache=None, log=print, progress=lambda pct: None):
     emf_warned = False
 
     # I-V sweep at every orbit point, as the instrument would see it
-    iv_I = np.full((n_orb, p.vsteps), np.nan)          # measured current (A)
-    iv_Iend = np.full((n_orb, p.vsteps), np.nan)       # model current at the tether end, before the preamp (A)
+    iv_I = np.full((n_orb, p.vsteps), np.nan)          # measured current (A, + up the tether)
+    iv_Iend = np.full((n_orb, p.vsteps), np.nan)       # model current at the tether end, before the preamp (A, + up the tether)
     iv_lo, iv_hi = iv_limits()
 
     log(f"Evaluating forces: {n_orb} orbit points x {p.vsteps} bias values x {n_pts} tether points ...")

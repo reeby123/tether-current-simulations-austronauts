@@ -151,7 +151,7 @@ def drive_force_function(row_at, I_mean, g, waveform, vmin, vmax, f_mod, keep_me
 def force_axis_split(pt, ref_bearing):
     """Split the force direction against the direction of travel.
 
-    The force is horizontal and perpendicular to B, along bearing ref_bearing for positive current.
+    The force is horizontal and perpendicular to B, along bearing ref_bearing for positive (upward) current.
     x = along-track (in the orbital plane), y = cross-track (out of it, + = left of travel).
     Returns (v_bearing, delta, ca, cl): travel bearing (deg), force angle clockwise from travel (deg),
     and the along-track and cross-track shares of a displacement along the force."""
@@ -211,7 +211,7 @@ def run_vibration(r, i, a, log=print, progress=lambda pct: None):
 
     # Current at the tether end over time, and the part of it that actually drives the motion
     # (the cycle mean is removed unless mean_force is 'yes'). Its sign sets the force direction.
-    I_end_t = np.interp(V, V_tab, I_tab[:, -1])                    # signed endpoint current (A)
+    I_end_t = np.interp(V, V_tab, I_tab[:, -1])                    # signed endpoint current (A, + up the tether)
     drive_end_t = I_end_t if keep_mean else I_end_t - float(I_mean[-1])
 
     v_bearing, delta, ca, cl = force_axis_split(pt, ref)

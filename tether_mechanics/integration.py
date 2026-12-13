@@ -68,7 +68,7 @@ def integrate_force_vectors(f_mag, f_dir, ref_bearing, length):
     """Integrate f(s) over the tether as vectors.
 
     f_mag, f_dir: force per metre (N/m) and its bearing (deg from true north), shape (n_orb, n_bias, n_pts).
-    ref_bearing: reference bearing per orbit point (deg), shape (n_orb,). length: tether length (m).
+    ref_bearing: reference bearing per orbit point (deg), shape (n_orb,): the force direction for upward current. length: tether length (m).
     Returns F_total (N), F_bearing (deg from true north) and F_signed (N, + along the reference bearing),
     each (n_orb, n_bias), NaN where an orbit point has no force data."""
     n_pts = f_mag.shape[2]

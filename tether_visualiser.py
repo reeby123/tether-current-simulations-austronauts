@@ -22,6 +22,9 @@ and in the tabs on the right:
 Orbit: circular, altitude 100 to 1000 km. Orbit type 'sso' (sun-synchronous) computes the inclination from the
 altitude; 'custom' uses the inclination you enter (typing an inclination switches the type to custom).
 
+Current sign convention: tether current is positive UP the tether (towards the satellite, away from the end
+mass) and negative down. The force direction used as the "reference bearing" is the one for upward current.
+
 Animation axis convention: x = along-track (+ = direction of travel), y = cross-track
 (+ = left of travel), z = up, away from the Earth's surface (right-handed).
 
@@ -788,7 +791,7 @@ class AnimationTab(QtWidgets.QWidget):
         avi = av.twinx()
         avi.plot(v.t, v.I_end * 1e3, color=RED, lw=1)
         avi.axhline(0, color=GRID, lw=0.6)
-        avi.set_ylabel("I_end (mA)", fontsize=8, color=RED)
+        avi.set_ylabel("I_end (mA, + up)", fontsize=8, color=RED)
         avi.tick_params(colors=MUTED, labelsize=8)
         self.dot_i, = avi.plot([v.t[0]], [v.I_end[0] * 1e3], "o", color=RED)
 
@@ -814,7 +817,7 @@ class AnimationTab(QtWidgets.QWidget):
             + ("Oscillating part of the force only (the mean force, which drives the slow drift / libration, is removed; "
                "'set mean_force yes' includes it)." if v.mean_removed else
                "Mean force included: the tether drifts as well as vibrates.")
-            + "\nForce arrow: green = positive drive current, red = negative (flips 180 deg with the current).")
+            + "\nForce arrow: green = positive (upward) drive current, red = negative (downward); it flips 180 deg with the current.")
         self.show_frame(0)
         self.play()
 
@@ -840,7 +843,7 @@ def export_iv_curves(r, points=None, out_dir=config.IV_EXPORT_DIR):
         path = os.path.join(out_dir, name)
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["V_bias (V)", "I_endpoint (A)"])
+            w.writerow(["V_bias (V)", "I_endpoint (A, + up the tether)"])
             for v, cur in zip(r.V_bias, r.iv_Iend[i]):
                 w.writerow([v, cur])
         paths.append(path)
@@ -892,7 +895,7 @@ def draw_iv_figure(fig, r, i, j):
         ax.text(0.5, 0.5, "no sweep at this orbit point\n(zero motional EMF)", transform=ax.transAxes,
                 ha="center", va="center", color=MUTED)
     ax.set_xlabel("V_bias (V)")
-    ax.set_ylabel("measured current (mA)")
+    ax.set_ylabel("measured current (mA, + up)")
     rng = f"preamp range {lo:+.1f} to {hi:+.1f} mA" if r.iv_clipped else "no preamp clipping"
     ax.set_title(f"I-V curve, orbit point {i + 1}  ({rng})", fontsize=10)
 
@@ -918,7 +921,7 @@ def draw_iv_figure(fig, r, i, j):
         cb.ax.tick_params(colors=MUTED, labelsize=8)
     ax2.axhline(0, color=GRID, lw=0.8)
     ax2.set_xlabel("V_bias (V)")
-    ax2.set_ylabel("measured current (mA)")
+    ax2.set_ylabel("measured current (mA, + up)")
     ax2.set_title(f"All {int(good.sum())} sweeps", fontsize=10)
 
 
@@ -1004,7 +1007,7 @@ class CurrentProfileTab(QtWidgets.QWidget):
         self.note = QtWidgets.QLabel(
             "The force at each point is |current| x B_perp (the field component perpendicular to the tether), so "
             "the force profile has the shape of this current. The model's current is zero at s = 0 and builds up "
-            "to the endpoint current at s = L. Positive = the direction the motional EMF drives current.")
+            "to the endpoint current at s = L. Positive = current flowing up the tether (towards the satellite); negative = down (towards the end mass).")
         self.note.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
         self.note.setWordWrap(True)
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
@@ -1061,7 +1064,7 @@ class CurrentProfileTab(QtWidgets.QWidget):
         ax1.plot([s[-1]], [I_end[j] * mA], "s", color=GREEN, ms=7, label="endpoint current")
         ax1.axhline(0, color=GRID, lw=0.8)
         ax1.set_xlabel("position along tether s (m)")
-        ax1.set_ylabel("current (mA)")
+        ax1.set_ylabel("current (mA, + up the tether)")
         ax1.set_title(f"Current along the tether, V_bias = {Vb:+.1f} V", fontsize=10)
         ax1.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, loc="best")
 
@@ -1072,7 +1075,7 @@ class CurrentProfileTab(QtWidgets.QWidget):
         ax2.axvline(Vb, color=ORANGE, lw=0.8)
         ax2.axhline(0, color=GRID, lw=0.8)
         ax2.set_xlabel("V_bias (V)")
-        ax2.set_ylabel("current (mA)")
+        ax2.set_ylabel("current (mA, + up the tether)")
         ax2.set_title("Current against bias at the ends and middle", fontsize=10)
         ax2.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
 
@@ -1487,6 +1490,8 @@ Input names
   vmax is applied during each orbit time step (step_s), so the sweep frequency is 1 / step_s.
   Animation axes: x = along-track (+ = travel), y = cross-track (+ = left of travel), z = up.
   The force arrow flips direction (green/red) with the sign of the driving current.
+  Current sign: positive = up the tether (towards the satellite), negative = down. Applies to the current profile,
+  the I-V curves and their CSV export, the animation's current and force arrow, and the signed forces.
   ADCS input: attach_offset (how far below the satellite centre of mass the tether is attached, m)
   (material: aluminium, copper, or other -> then set density and youngs)
   Environment tab: scroll down (mouse wheel or scroll bar) for the ion composition and equivalent ion mass.
@@ -1810,8 +1815,8 @@ class MainWindow(QtWidgets.QMainWindow):
         c.write(f"  force is {abs(v.delta):.0f} deg {'clockwise' if v.delta >= 0 else 'anticlockwise'} of the "
                 f"travel direction (x x{abs(v.ca):.2f}, y x{abs(v.cl):.2f} of the amplitude)")
         pos = float(np.mean(v.drive_end >= 0))
-        c.write(f"  driving current at the tether end is positive {100 * pos:.0f}% of the time "
-                f"and negative {100 * (1 - pos):.0f}% (mean current at the end {v.I_mean_end * 1e3:+.3g} mA)")
+        c.write(f"  driving current at the tether end is upward (positive) {100 * pos:.0f}% of the time "
+                f"and downward (negative) {100 * (1 - pos):.0f}% (mean current at the end {v.I_mean_end * 1e3:+.3g} mA, + up)")
         c.write(f"  drive frequency = {v.f_mod:g} Hz = harmonic {v.n_harm:.2f} of f1 = {v.f1:.4g} Hz "
                 f"(nearest mode is {100 * v.off:.0f}% of f1 away)")
         c.write("  play / pause / speed <x> control playback, or use the controls under the animation.", MUTED)
@@ -1941,7 +1946,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if good.any():
             kp = int(np.nanargmax(np.abs(fm_len)))
             sel, _ = self.selector.values()
-            c.write("  mean force per metre (averaged over the bias sweep, + = along the reference bearing):")
+            c.write("  mean force per metre (averaged over the bias sweep, + = along the reference bearing, the force direction for upward current):")
             c.write(f"    whole run          = {np.nanmean(fm_len):+.4e} N/m   "
                     f"(mean magnitude {np.nanmean(np.abs(fm_len)):.4e} N/m)")
             c.write(f"    peak orbit point   = {fm_len[kp]:+.4e} N/m at orbit pt {kp + 1}")

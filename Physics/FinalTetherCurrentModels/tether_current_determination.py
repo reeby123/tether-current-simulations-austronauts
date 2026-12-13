@@ -74,8 +74,8 @@ def oml_tether_current(V_bias, Ne, Te_K, V_plasma, V_emf, tether_length, tether_
     if V_emf == 0:
         pass
     else:
-        # Current DOWN the tether is positive; sign mirrors the curve for V_emf < 0.
-        sign = np.sign(V_emf)
+        # Current UP the tether (towards the satellite) is positive; sign mirrors the curve for V_emf < 0.
+        sign = -np.sign(V_emf)
         Te_eV = kB * Te_K / e
 
         # Floating potential from electron/ion balance (no EMF), solved by iteration:

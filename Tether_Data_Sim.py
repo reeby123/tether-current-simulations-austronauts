@@ -1,3 +1,11 @@
+"""
+Tether data simulation: orbit sweep of the I-V curve, plasma-parameter analysis, Lorentz force and tether modes.
+
+Current sign convention: tether current is positive UP the tether (towards the satellite) and negative down.
+oml_tether_current returns it that way and lorentz_force takes it that way. The preamp model below is defined for
+current positive DOWN the tether, so main() negates the current going into it and coming out.
+"""
+
 import os
 import csv
 import glob
@@ -47,6 +55,7 @@ EMF_CHECK_TOL = 0.05          # warn once if the predicted v x B . L differs fro
 # Approximate linear model: V_measure = V_MEASURE_OFFSET + V_MEASURE_GAIN * I_endpoint
 # Clamped to the amp's supply rails. Replace with the real transimpedance
 # transfer function once the preamp design is finalized.
+# Defined for current positive DOWN the tether (the range is about -5 to +6 mA).
 V_MEASURE_OFFSET = 1.5       # V, DC offset (approx. midpoint)
 V_MEASURE_GAIN = 300         # V per A (approx. gain), TODO: replace with real transimpedance gain
 V_MEASURE_MIN = 0.0          # V, lower rail clamp
@@ -71,15 +80,17 @@ K_PER_EV = 11604.518         # K per eV
 
 
 def preamp_transfer_function(I_endpoint):
-    """Placeholder linear approximation of the preamp's transfer function."""
+    """Placeholder linear approximation of the preamp's transfer function.
+    I_endpoint is the current positive DOWN the tether (negate the model's up-positive current first)."""
     v = V_MEASURE_OFFSET + V_MEASURE_GAIN * I_endpoint
     return float(np.clip(v, V_MEASURE_MIN, V_MEASURE_MAX))
 
 
 def derive_current_from_voltage(V_measure):
     """Invert the preamp transfer function: recover the current implied by the
-    GPIO-measured voltage. Uses the same offset/gain as preamp_transfer_function,
-    so update both together when the real transimpedance gain is known."""
+    GPIO-measured voltage (positive DOWN the tether, like the transfer function). Uses the same
+    offset/gain as preamp_transfer_function, so update both together when the real transimpedance
+    gain is known."""
     return (V_measure - V_MEASURE_OFFSET) / V_MEASURE_GAIN
 
 
@@ -136,31 +147,49 @@ def choose_material():
 
 
 def tether_modal_analysis(m_sat, m_end, tether_length, tether_radius, rho, E_mod,
-                          orbit_radius, n_modes=N_MODES):
-    """Gravity-gradient tension and natural frequencies of the tether.
+                          orbit_radius, n_modes=N_MODES, com_correction=False):
+    """Gravity-gradient tension, including the tether's own mass, and natural frequencies of the tether.
 
-    Main satellite (zenith) and end mass (nadir) on a vertical tether, circular orbit.
+    Main satellite (zenith) and end mass (nadir) on a vertical tether, circular orbit, orbital rate n = Omega.
       Omega^2 = GM / r^3
-      T       = 3 Omega^2 m_red L,  m_red = m_sat m_end / (m_sat + m_end)
-      mu      = rho pi r^2
-      f_n     = n / (2L) sqrt(T / mu)               (transverse harmonics)
-      f_long  = 1/(2 pi) sqrt((E A / L) / m_red)    (two masses on an elastic tether)
-    The tether's own mass is neglected in T (uniform-tension string)."""
+      lambda  = rho pi r^2                          (tether mass per metre, called mu below)
+      T_sat   = 3 Omega^2 (m_e L + lambda L^2 / 2)  tension at the satellite attachment
+      T_end   = 3 Omega^2 m_e L                     tension at the end mass
+      f_n     = n / (2L) sqrt(T_sat / mu)           (transverse harmonics)
+      f_long  = 1/(2 pi) sqrt((E A / L) / m_red)    (two masses on an elastic tether, m_red = m_sat m_end/(m_sat + m_end))
+
+    This takes the satellite attachment to be at the system's centre of mass. With com_correction=True the
+    centre-of-mass offset is included: the centre of mass sits x_c = (m_e L + lambda L^2 / 2) / M below the
+    satellite, M = m_sat + lambda L + m_e, so T_sat = 3 Omega^2 m_sat x_c (the image formula times m_sat / M) and
+    T_end = 3 Omega^2 m_e (L - x_c). Both reduce to the formulas above for a heavy satellite.
+
+    The transverse modes treat the string as having the uniform tension T_sat, the largest value along the tether
+    (the tension falls to T_end at the end mass)."""
     omega2 = Earth_G * Earth_Mass / orbit_radius ** 3
     m_red = m_sat * m_end / (m_sat + m_end)
-    T = 3.0 * omega2 * m_red * tether_length
     area = np.pi * tether_radius ** 2
-    mu = rho * area
+    mu = rho * area                                           # tether mass per metre (lambda)
+    L = tether_length
+    m_tether = mu * L
+    T_sat = 3.0 * omega2 * (m_end * L + mu * L ** 2 / 2.0)
+    T_end = 3.0 * omega2 * m_end * L
+    x_com = 0.0
+    if com_correction:
+        x_com = (m_end * L + mu * L ** 2 / 2.0) / (m_sat + m_tether + m_end)
+        T_sat = 3.0 * omega2 * m_sat * x_com
+        T_end = 3.0 * omega2 * m_end * (L - x_com)
+    T = T_sat
     wave_speed = np.sqrt(T / mu)
     n = np.arange(1, n_modes + 1)
-    f_trans = n * wave_speed / (2.0 * tether_length)
-    f_long = np.sqrt(E_mod * area / tether_length / m_red) / (2.0 * np.pi)
+    f_trans = n * wave_speed / (2.0 * L)
+    f_long = np.sqrt(E_mod * area / L / m_red) / (2.0 * np.pi)
     return dict(
         omega=np.sqrt(omega2), orbital_period_s=2 * np.pi / np.sqrt(omega2),
-        m_red=m_red, tension_N=T, mu_kg_m=mu, wave_speed_mps=wave_speed,
+        m_red=m_red, tension_N=T, tension_end_N=T_end, tether_mass_kg=m_tether, com_offset_m=x_com,
+        mu_kg_m=mu, wave_speed_mps=wave_speed,
         modes=n, f_transverse_Hz=f_trans, f_longitudinal_Hz=f_long,
-        n_at_1Hz=2.0 * tether_length * 1.0 / wave_speed,
-        n_at_10Hz=2.0 * tether_length * 10.0 / wave_speed,
+        n_at_1Hz=2.0 * L * 1.0 / wave_speed,
+        n_at_10Hz=2.0 * L * 10.0 / wave_speed,
     )
 
 
@@ -178,13 +207,13 @@ def lorentz_force(I_profile, tether_length, v_north, v_east, Bn, Be, Bd, V_emf,
       f_mag_N_per_m  force per metre magnitude (N/m)
       direction_deg  bearing of the force, degrees clockwise from true north (0-360);
                      NaN where the current is zero
-      emf_ratio      predicted / actual motional EMF (sanity check, ~1 expected)
-      bearing_pos_current_deg  bearing of the force for positive (downward) current
+      emf_ratio      predicted / actual motional EMF magnitude (sanity check, ~1 expected)
+      bearing_pos_current_deg  bearing of the force for positive (upward) current
 
     Assumptions: tether along the local vertical, I_profile evenly spaced from
-    s = 0 to s = L, B in nT, and positive I flows in the direction in which the
-    motional EMF is positive (the code picks up/down by comparing v x B . l_hat
-    with V_emf, so it follows get_motional_emf's sign convention)."""
+    s = 0 to s = L, B in nT, and positive I flows UP the tether (towards the satellite), so l_hat is
+    local up. get_motional_emf's V_emf is the EMF along the downward direction, so the EMF predicted
+    here for l_hat = up is -V_emf and the sanity check compares magnitudes."""
     # IRI/WMM wrappers may return size-1 arrays; force plain floats so the vectors are shape (3,)
     def _f(x):
         return float(np.asarray(x, dtype=float).ravel()[0])
@@ -198,17 +227,14 @@ def lorentz_force(I_profile, tether_length, v_north, v_east, Bn, Be, Bd, V_emf,
 
     B_T = np.array([Bn, Be, Bd]) * B_UNITS_TO_TESLA
     v = np.array([v_north, v_east, 0.0])
-    l_hat = np.array([0.0, 0.0, -1.0])          # local up (NED: down is +z)
+    l_hat = np.array([0.0, 0.0, -1.0])          # local up (NED: down is +z); positive current flows up
 
     emf_pred = tether_length * np.dot(np.cross(v, B_T), l_hat)
     emf_ratio = np.nan
     if V_emf != 0 and emf_pred != 0:
-        emf_ratio = emf_pred / V_emf
-        if emf_ratio < 0:                       # flip so +I is the EMF-driven direction
-            l_hat = -l_hat
-            emf_ratio = -emf_ratio
+        emf_ratio = abs(emf_pred / V_emf)
 
-    f_dir = np.cross(l_hat, B_T)                # N/m per ampere, in North-East-Down
+    f_dir = np.cross(l_hat, B_T)                # N/m per ampere of upward current, in North-East-Down
     f_N = I_pts * f_dir[0]
     f_E = I_pts * f_dir[1]
     f_D = I_pts * f_dir[2]                      # zero for a vertical tether
@@ -232,7 +258,9 @@ def linfit(x, y):
 def analyze_iv_curve(V, I, area, mi, i_meas_min, i_meas_max):
     """Extract plasma parameters from one I_measure vs V_bias curve. Failed
     steps leave NaN and add a flag to the returned 'flags' list.
-    mi is the ion mass in kg (the model's equivalent ion mass at the orbit point's altitude)."""
+    mi is the ion mass in kg (the model's equivalent ion mass at the orbit point's altitude).
+    I and the limits i_meas_min / i_meas_max are in the same sign convention (the curve is flipped below
+    if it falls, so either sign convention gives the same result)."""
     r = dict(V_float=np.nan, V_plasma=np.nan, Te_eV=np.nan, Te_fit_R2=np.nan,
              ne_esat=np.nan, ni_isat=np.nan, n_valid=0, flags=[])
 
@@ -248,7 +276,7 @@ def analyze_iv_curve(V, I, area, mi, i_meas_min, i_meas_max):
     valid = (I > i_meas_min + tol) & (I < i_meas_max - tol)
     r["n_valid"] = int(valid.sum())
 
-    # For V_emf < 0 the model mirrors the curve (current falls as bias rises).
+    # Depending on the sign of V_emf the curve rises or falls with bias.
     # Flip it so the rest of the analysis always sees a rising curve.
     vi = np.where(valid)[0]
     if vi.size >= 2 and I[vi[-1]] < I[vi[0]]:
@@ -337,12 +365,13 @@ def main():
     end_mass = float(input("End mass (kg, deployed nadir): "))
     material, rho, E_mod = choose_material()
 
-    # ---- Gravity-gradient tension and natural frequencies ----
+    # ---- Gravity-gradient tension (including the tether's own mass) and natural frequencies ----
     modal = tether_modal_analysis(satellite_mass, end_mass, tether_length, tether_radius,
                                   rho, E_mod, init_orbit[0])
     print(f"\nTether ({material}, rho={rho:g} kg/m^3, E={E_mod:.3g} Pa):")
-    print(f"  mu                    = {modal['mu_kg_m']:.4g} kg/m")
-    print(f"  Gravity-gradient T    = {modal['tension_N']:.4g} N")
+    print(f"  mu                    = {modal['mu_kg_m']:.4g} kg/m  (tether mass {modal['tether_mass_kg']:.4g} kg)")
+    print(f"  Gravity-gradient T    = {modal['tension_N']:.4g} N at the satellite, "
+          f"{modal['tension_end_N']:.4g} N at the end mass")
     print(f"  Transverse f1         = {modal['f_transverse_Hz'][0]:.4g} Hz "
           f"(f_n = n * f1, wave speed {modal['wave_speed_mps']:.4g} m/s)")
     print(f"  Longitudinal f        = {modal['f_longitudinal_Hz']:.4g} Hz")
@@ -357,8 +386,10 @@ def main():
         ("material", material, ""), ("density", rho, "kg/m^3"), ("youngs_modulus", E_mod, "Pa"),
         ("tether_length", tether_length, "m"), ("tether_diameter", tether_thickness, "m"),
         ("main_satellite_mass", satellite_mass, "kg"), ("end_mass", end_mass, "kg"),
+        ("tether_mass", modal["tether_mass_kg"], "kg"),
         ("orbital_rate", modal["omega"], "rad/s"), ("linear_density_mu", modal["mu_kg_m"], "kg/m"),
         ("gravity_gradient_tension", modal["tension_N"], "N"),
+        ("gravity_gradient_tension_at_end_mass", modal["tension_end_N"], "N"),
         ("wave_speed", modal["wave_speed_mps"], "m/s"),
         ("transverse_f1", modal["f_transverse_Hz"][0], "Hz"),
         ("longitudinal_f", modal["f_longitudinal_Hz"], "Hz"),
@@ -399,8 +430,10 @@ def main():
     # Plasma-analysis geometry / measurable range (from the same preamp constants).
     # The equivalent ion mass depends on altitude, so it is evaluated per orbit point below.
     area = 2 * np.pi * tether_radius * tether_length                 # collecting area (m^2)
-    i_meas_max = (V_MEASURE_MAX - V_MEASURE_OFFSET) / V_MEASURE_GAIN  # A
-    i_meas_min = (V_MEASURE_MIN - V_MEASURE_OFFSET) / V_MEASURE_GAIN  # A
+    # The preamp range is defined for current positive DOWN the tether; the currents handled here are positive UP,
+    # so the range is mirrored.
+    i_meas_max = -(V_MEASURE_MIN - V_MEASURE_OFFSET) / V_MEASURE_GAIN  # A
+    i_meas_min = -(V_MEASURE_MAX - V_MEASURE_OFFSET) / V_MEASURE_GAIN  # A
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     os.makedirs(SWEEP_DIR, exist_ok=True)
@@ -456,6 +489,8 @@ def main():
             mi = equivalent_ion_mass(alt)
 
             # ---- Sweep V_bias at this orbit point ----
+            # Currents in these files are positive UP the tether. I_measure is the current recovered from the
+            # preamp voltage, converted back to up-positive (the preamp itself works with current positive down).
             rows = [['V_bias', 'I_endpoint', 'V_measure', 'I_measure']]
             I_measure_sweep = []
             curr_time_log = curr_time.strftime("%Y-%b-%d %H:%M:%S")
@@ -464,8 +499,8 @@ def main():
                 I_avg, I_e_avg, I_i_avg, I_min, V_float, I_endpoint, I = oml_tether_current(
                     V_bias, ne_traj, Te_traj, V_plasma, V_emf, tether_length, tether_radius, alt
                 )
-                V_measure = preamp_transfer_function(I_endpoint)
-                I_measure = derive_current_from_voltage(V_measure)
+                V_measure = preamp_transfer_function(-I_endpoint)
+                I_measure = -derive_current_from_voltage(V_measure)
                 rows.append([V_bias, I_endpoint, V_measure, I_measure])
                 I_measure_sweep.append(I_measure)
 
