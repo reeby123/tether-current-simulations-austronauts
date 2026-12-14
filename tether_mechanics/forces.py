@@ -112,9 +112,8 @@ def point_forces(args):
     lorentz_force is called once per point with a unit current; the force per metre at each force point is
     then |I| x (that result), with the direction flipped for negative current.
 
-    Current is positive UP the tether. lorentz_force() takes positive current as flowing DOWN, so the force
-    direction it returns for a positive current is turned through 180 degrees here, and the same is done to the
-    reference bearing, so the force on the tether itself is unchanged."""
+    Current is positive UP the tether, and so is lorentz_force's: its direction and bearing_pos_current_deg are
+    for upward current."""
     i, pt, p, V_bias = args
     radius = p.diameter / 2.0
     alt = scalar(pt.alt)                              # km, as equivalent_ion_mass expects
@@ -145,9 +144,8 @@ def point_forces(args):
                 unit = lorentz_force(np.ones(2), p.length, pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd,
                                      V_emf, n_points=n_pts)
                 g_pos = np.asarray(unit["f_mag_N_per_m"], dtype=float)      # force per metre per amp
-                # lorentz_force's positive current flows down; ours flows up, so turn the directions round
-                d_pos = (np.asarray(unit["direction_deg"], dtype=float) + 180.0) % 360.0   # bearing for positive (up) current
-                res.ref_bearing = (unit["bearing_pos_current_deg"] + 180.0) % 360.0
+                d_pos = np.asarray(unit["direction_deg"], dtype=float)      # bearing for positive (upward) current
+                res.ref_bearing = unit["bearing_pos_current_deg"]
                 if np.isfinite(unit["emf_ratio"]) and abs(unit["emf_ratio"] - 1.0) > EMF_CHECK_TOL:
                     res.warning = (f"WARNING: predicted v x B . L is {unit['emf_ratio']:.3g}x V_emf. "
                                    "Check B units / tether direction in lorentz_force().")

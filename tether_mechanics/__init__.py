@@ -10,6 +10,7 @@ tether_mechanics: the physics of the tether, with no GUI code.
     torque        tether-induced torque and the ADCS restoring torque
     vibration     transverse deflection of the tether under the time-varying bias
     simulation    run_engine, which ties orbit, forces and totals together
+    deployment    barber-pole deployment of the tether (launch energy, pole tension, friction), self-contained
 """
 
 from . import config
@@ -31,3 +32,8 @@ from .vibration import (
     drive_force_function, force_axis_split, drive_resonance,
 )
 from .simulation import run_engine
+from .deployment import (
+    DeployParams, DEPLOY_PARAM_INFO, DEPLOY_CHOICES, apply_deploy_param, run_deployment, simulate_deployment,
+    deployment_summary_lines, deployment_rows, spring_deploy_velocity, helix_angle, barberpole_tension,
+    gravity_gradient_tension,
+)

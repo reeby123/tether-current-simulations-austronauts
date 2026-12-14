@@ -16,6 +16,7 @@ from Tether_Data_Sim import OUTPUT_DIR
 ALT_MIN_KM = 100.0           # altitude range covered by the ion composition table and the plasma models
 ALT_MAX_KM = 1000.0
 INIT_TIME = datetime(2026, 1, 1, 0, 0, 0)
+DEPLOY_CSV = "Visualiser_Deployment.csv"   # deployment time series, written into OUTPUT_DIR
 EXPORT_CSV = "Visualiser_Force_Export.csv"
 IV_EXPORT_DIR = os.path.join(OUTPUT_DIR, "iv_curves")      # one iv_curve_point_*.csv per orbit point
 

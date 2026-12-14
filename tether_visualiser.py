@@ -15,6 +15,8 @@ and in the tabs on the right:
     Animation    3D animation of the tether vibrating under the time-varying bias,
                  split into x (along-track) and y (cross-track) motion, with a force arrow
                  that flips with the direction of the current
+    Deployment   the tether paid out straight down through a barber pole: launch velocity, wraps and friction
+                 are set on the tab; animation of the deployment with speed, tension and energy against length
     Positions    where each force point sits (orbit position + tether schematic)
     Environment  plasma density/temperature, magnetic field, EMF, and the ion composition (with the
                  equivalent ion mass) along the orbit; the plots scroll vertically
@@ -44,6 +46,7 @@ This file holds the GUI only. The physics lives in the tether_mechanics package:
         torque.py        tether-induced torque and ADCS restoring torque
         vibration.py     transverse deflection of the tether under the time-varying bias
         simulation.py    run_engine (orbit + forces + totals)
+        deployment.py    barber-pole deployment solver (self-contained: launch energy, pole tension, friction)
 
 Run it from the repo root (next to Tether_Data_Sim.py and the tether_mechanics folder):
 
@@ -60,6 +63,7 @@ import html
 import shlex
 import traceback
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 from scipy import constants
@@ -70,6 +74,7 @@ import matplotlib.cm
 import matplotlib.colors
 import matplotlib.ticker
 from matplotlib.collections import LineCollection
+from matplotlib.patches import Rectangle
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_qt5agg import (
     FigureCanvasQTAgg as FigureCanvas,
@@ -88,6 +93,8 @@ from tether_mechanics import (
     run_engine, run_vibration, tether_current_profiles,
     mean_force_per_metre, end_mass_force_per_metre,
     adcs_restoring_torque, adcs_summary_lines,
+    DeployParams, DEPLOY_PARAM_INFO, DEPLOY_CHOICES, apply_deploy_param, run_deployment,
+    deployment_summary_lines, deployment_rows,
 )
 from tether_mechanics.utils import scalar
 
@@ -1244,6 +1251,242 @@ class AdcsTorqueTab(QtWidgets.QWidget):
         self.canvas.draw_idle()
 
 
+# ----------------------------------------------------------------------------
+# Deployment: the tether paid out straight down through a barber pole
+# ----------------------------------------------------------------------------
+def build_deployment_plots(fig, d):
+    """Draw the deployment figure for the result d (from tether_mechanics.deployment) and return a namespace holding
+    the moving artists (h.animated is a list of (axes, artist))."""
+    fig.clear()
+    L, lam = d.L, d.lam
+    m = d.moving
+    gs = fig.add_gridspec(4, 2, width_ratios=[0.8, 1.5])
+    h = SimpleNamespace()
+
+    # ---- the tether hanging straight down from the satellite (z up, so the end mass is at z = -l) ----
+    a0 = fig.add_subplot(gs[:, 0])
+    style_axes(a0)
+    a0.set_xlim(-1.0, 1.0)
+    a0.set_ylim(-1.1 * L, 0.14 * L)
+    a0.set_xticks([])
+    a0.set_ylabel("z: up from the satellite (m)", fontsize=8)
+    a0.set_title("Deploying straight down (z up)", color=TEXT, fontsize=10)
+    a0.axhline(-L, color=MUTED, lw=0.8, ls="--")
+    a0.annotate(f"full length {L:g} m", (0.95, -L), xytext=(0, 4), textcoords="offset points", ha="right",
+                color=MUTED, fontsize=8)
+    if d.brake_start > 0:
+        a0.axhline(-d.brake_start, color=ORANGE, lw=0.8, ls=":")
+        a0.annotate("pole acts from here", (-0.95, -d.brake_start), xytext=(0, 4), textcoords="offset points",
+                    color=ORANGE, fontsize=8)
+    a0.add_patch(Rectangle((0.15, 0.0), 0.35, 0.1 * L, fc=PANEL, ec=ORANGE, lw=1.5))          # barber pole
+    a0.annotate("barber pole", (0.5, 0.05 * L), xytext=(4, 0), textcoords="offset points", color=ORANGE,
+                fontsize=8, va="center")
+    a0.plot([0], [0], "s", color=GREEN, ms=12)
+    a0.annotate("satellite", (-0.1, 0), xytext=(-4, 0), textcoords="offset points", ha="right", color=GREEN,
+                fontsize=8)
+    h.line, = a0.plot([0, 0], [0, 0], color="white", lw=2.0)
+    h.endm, = a0.plot([0], [0], "o", color=RED, ms=9)
+    h.txt = a0.text(0.03, 0.02, "", transform=a0.transAxes, va="bottom", color=TEXT, fontsize=8)
+
+    # ---- speed against time ----
+    a1 = fig.add_subplot(gs[0, 1])
+    style_axes(a1)
+    a1.plot(d.t, d.v, color=GREEN)
+    a1.set_ylabel("speed (m/s)", fontsize=8)
+    a1.set_xlabel("time (s)", fontsize=8)
+    a1.set_title("Deployment speed", color=TEXT, fontsize=10)
+    h.cur1 = a1.axvline(d.t[0], color="white", lw=0.8)
+
+    # ---- speed against deployed length, with the speed above which the pole's multiplier does not apply ----
+    a2 = fig.add_subplot(gs[1, 1])
+    style_axes(a2)
+    a2.plot(d.l[m], d.v[m], color=GREEN, label="speed")
+    a2.plot(d.l[m], np.sqrt(d.T0[m] / lam), color=RED, ls="--", lw=1.0, label="sqrt(T0 / lambda)")
+    if d.brake_start > 0:
+        a2.axvline(d.brake_start, color=ORANGE, lw=0.8, ls=":")
+    a2.set_ylabel("speed (m/s)", fontsize=8)
+    a2.set_xlabel("deployed length (m)", fontsize=8)
+    a2.set_title("Speed against length (pole multiplier works below the dashed line)", color=TEXT, fontsize=9)
+    a2.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+    h.dot2, = a2.plot([d.l[0]], [d.v[0]], "o", color=ORANGE)
+
+    # ---- tension against deployed length ----
+    a3 = fig.add_subplot(gs[2, 1])
+    style_axes(a3)
+    a3.plot(d.l[m], d.T0[m] * 1e3, color=ACCENT, label="T0: natural tension (drive)")
+    a3.plot(d.l[m], d.tension[m] * 1e3, color=ORANGE, label="tension in the tether (pole + friction)")
+    if d.amplification > 1.0:
+        cap = np.where(d.l >= d.brake_start, d.T0 * d.amplification, np.nan)
+        a3.plot(d.l[m], cap[m] * 1e3, color=MUTED, ls="--", lw=1.0, label="holding capacity T0 x multiplier")
+    a3.set_ylabel("tension (mN)", fontsize=8)
+    a3.set_xlabel("deployed length (m)", fontsize=8)
+    a3.set_title("Tension", color=TEXT, fontsize=10)
+    a3.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+    h.cur3 = a3.axvline(d.l[0], color="white", lw=0.8)
+
+    # ---- energy of the end mass against deployed length ----
+    a4 = fig.add_subplot(gs[3, 1])
+    style_axes(a4)
+    a4.plot(d.l[m], d.KE[m] * 1e3, color=GREEN, label="kinetic energy")
+    a4.plot(d.l[m], d.W_brake[m] * 1e3, color=ORANGE, label="absorbed by the pole")
+    a4.plot(d.l[m], d.W_friction[m] * 1e3, color=RED, label="absorbed by friction")
+    a4.plot(d.l[m], d.W_gravity_gradient[m] * 1e3, color=ACCENT, label="gravity-gradient work")
+    a4.set_ylabel("energy (mJ)", fontsize=8)
+    a4.set_xlabel("deployed length (m)", fontsize=8)
+    a4.set_title("Energy: launch energy is absorbed along the length", color=TEXT, fontsize=10)
+    a4.legend(fontsize=7, facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+    h.cur4 = a4.axvline(d.l[0], color="white", lw=0.8)
+
+    h.animated = [(a0, h.line), (a0, h.endm), (a0, h.txt), (a1, h.cur1), (a2, h.dot2), (a3, h.cur3), (a4, h.cur4)]
+    return h
+
+
+def update_deployment_frame(h, d, k):
+    """Move the deployment artists to frame k."""
+    l, v = float(d.l[k]), float(d.v[k])
+    h.line.set_data([0.0, 0.0], [0.0, -l])
+    h.endm.set_data([0.0], [-l])
+    if d.moving[k]:
+        state = "deploying"
+    else:
+        state = "end of the tether reached" if d.reached_end else "stopped, held by the barber pole"
+    h.txt.set_text(f"t = {d.t[k]:.1f} s   {state}\nlength {l:.2f} m   speed {v:.3f} m/s\n"
+                   f"tension {d.tension[k] * 1e3:.4f} mN   (natural tension T0 {d.T0[k] * 1e3:.4f} mN)")
+    h.cur1.set_xdata([d.t[k]])
+    h.dot2.set_data([l], [v])
+    h.cur3.set_xdata([l])
+    h.cur4.set_xdata([l])
+
+
+class DeployPlayer(AnimationTab):
+    """Animation and plots of one deployment run. Playback, scrubbing and speed come from AnimationTab."""
+
+    def placeholder(self):
+        self.fig.clear()
+        self.fig.text(0.5, 0.5, "No deployment yet.\nSet the inputs on the left and press Run deployment "
+                      "(or type 'deploy').", ha="center", va="center", color=MUTED, fontsize=13)
+        self.canvas.draw_idle()
+
+    def show_frame(self, k, from_scrub=False):
+        self.k = k
+        update_deployment_frame(self.h, self.v, k)
+        if not from_scrub:
+            self.scrub.blockSignals(True)
+            self.scrub.setValue(k)
+            self.scrub.blockSignals(False)
+        self._blit()
+
+    def set_data(self, d):
+        self.pause()
+        self.v = d
+        self.k, self.t_play = 0, 0.0
+        self.set_speed(max(0.02, float(d.t[-1]) / 30.0))                 # about 30 s of playback
+        self.bg = None
+        self.h = build_deployment_plots(self.fig, d)
+        self.animated = self.h.animated
+        for _, art in self.animated:
+            art.set_animated(True)
+        self.scrub.blockSignals(True)
+        self.scrub.setRange(0, len(d.t) - 1)
+        self.scrub.setValue(0)
+        self.scrub.blockSignals(False)
+        self.btn.setEnabled(True)
+        self.readout.setText("\n".join(deployment_summary_lines(d)))
+        self.show_frame(0)
+        self.play()
+
+
+class DeploymentTab(QtWidgets.QWidget):
+    """Deployment inputs (launch velocity, barber pole, friction) on the left, the animation and plots on the right.
+    The tether length, end mass, material, diameter and orbit altitude come from the main inputs."""
+    GROUPS = [
+        ("Launch velocity", ["velocity_source", "deploy_speed", "spring_k", "spring_x_initial", "spring_x_final"]),
+        ("Barber pole", ["wraps", "friction_mu", "pole_radius", "pole_height", "brake_start"]),
+        ("Natural tension and friction", ["t0_source", "t0_constant", "include_drive", "spool_friction"]),
+        ("Simulation", ["sim_time"]),
+    ]
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.dp = DeployParams()
+        self.fields = {}
+        inner = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 4, 0)
+        for title, keys in self.GROUPS:
+            box = QtWidgets.QGroupBox(title)
+            form = QtWidgets.QFormLayout(box)
+            form.setContentsMargins(8, 6, 8, 6)
+            form.setVerticalSpacing(4)
+            for key in keys:
+                label, unit, _, _, _ = DEPLOY_PARAM_INFO[key]
+                if key in DEPLOY_CHOICES:
+                    w = QtWidgets.QComboBox()
+                    w.addItems(list(DEPLOY_CHOICES[key]))
+                    w.activated[str].connect(lambda text, k=key: self.commit(k, text))
+                else:
+                    w = QtWidgets.QLineEdit()
+                    w.editingFinished.connect(lambda k=key: self.commit(k, self.fields[k].text()))
+                self.fields[key] = w
+                form.addRow(label + (f" ({unit})" if unit and unit != "yes/no" else ""), w)
+            lay.addWidget(box)
+        self.shared = QtWidgets.QLabel("")
+        self.shared.setWordWrap(True)
+        self.shared.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
+        lay.addWidget(self.shared)
+        lay.addStretch(1)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(inner)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        run = QtWidgets.QPushButton("Run deployment")
+        run.clicked.connect(win.deploy_clicked)
+        left = QtWidgets.QWidget()
+        left.setFixedWidth(360)
+        llay = QtWidgets.QVBoxLayout(left)
+        llay.setContentsMargins(0, 0, 0, 0)
+        llay.addWidget(scroll, 1)
+        llay.addWidget(run)
+        self.player = DeployPlayer(win)
+        row = QtWidgets.QHBoxLayout(self)
+        row.addWidget(left)
+        row.addWidget(self.player, 1)
+        self.refresh_fields()
+
+    def commit(self, key, text):
+        self.win.set_deploy_param(key, text)
+
+    def refresh_fields(self):
+        """Show the current DeployParams values (called after any change, wherever it came from)."""
+        for key, w in self.fields.items():
+            val = getattr(self.dp, key)
+            if isinstance(w, QtWidgets.QComboBox):
+                w.setCurrentIndex(max(w.findText(str(val)), 0))
+            elif not (w.hasFocus() and w.isModified()):
+                w.setText(val if isinstance(val, str) else f"{val:g}")
+            w.setStyleSheet("")
+
+    def mark_bad(self, key):
+        self.fields[key].setStyleSheet(f"border: 1px solid {RED};")
+
+    def update_shared(self):
+        p = self.win.params
+        lam = p.density * np.pi * (p.diameter / 2.0) ** 2
+        self.shared.setText(
+            f"From the main inputs: tether {p.length:g} m, {p.diameter * 1e3:g} mm {p.material} "
+            f"({lam * 1e3:.3g} g/m), end mass {p.end_mass:g} kg, circular orbit at {p.altitude_km:g} km. "
+            f"The tether hangs straight down from the satellite. Launch energy is 1/2 m v^2 of the end mass; the pole "
+            f"tension is T = (T0 - lambda v^2) exp(2 pi mu n cos theta) + lambda v^2 with tan theta = h / (2 pi n R).")
+
+    def draw(self):
+        self.update_shared()
+        self.player.draw()
+
+    def show_result(self, d):
+        self.player.set_data(d)
+
+
 class PositionsTab(QtWidgets.QWidget):
     COLS = ["Point", "s from satellite (m)", "Altitude (km)", "Force (N/m)", "Bearing (deg from N)"]
 
@@ -1458,7 +1701,7 @@ Commands
   setup                 guided prompts for the main inputs (Enter keeps the default)
   show                  list the current inputs
   set <name> <value>    change one input, e.g.  set length 250
-  props                 gravity-gradient tension and natural frequencies
+  props                 gravity-gradient tension (incl. the tether's own mass) and natural frequencies
   run                   run the simulation (can take a while)
   profile               show the current along the tether used for the force model (selected point and bias)
   torque                show the ADCS restoring torque needed to hold the tether on the vertical (selected point and bias)
@@ -1467,6 +1710,8 @@ Commands
                         one file per orbit point in data_handling_tether/iv_curves
                         (or just the selected orbit point)
   animate               animate the vibrating tether at the selected orbit point
+  deploy                deploy the tether straight down through the barber pole (Deployment tab)
+  depexport             write the deployment time series to CSV
   play / pause          control the animation   (speed <x> sets playback speed)
   point <n>             select orbit point n          (or use the sliders)
   bias <V>              select the bias nearest to V volts
@@ -1490,6 +1735,10 @@ Input names
   vmax is applied during each orbit time step (step_s), so the sweep frequency is 1 / step_s.
   Animation axes: x = along-track (+ = travel), y = cross-track (+ = left of travel), z = up.
   The force arrow flips direction (green/red) with the sign of the driving current.
+  Deployment inputs (set them on the Deployment tab or with 'set'): velocity_source (direct/springs), deploy_speed,
+  spring_k, spring_x_initial, spring_x_final, wraps, friction_mu, pole_radius, pole_height, brake_start,
+  t0_source (gravity/constant), t0_constant, include_drive (yes/no), spool_friction, sim_time.
+  The tether length, end mass, material, diameter and altitude come from the main inputs.
   Current sign: positive = up the tether (towards the satellite), negative = down. Applies to the current profile,
   the I-V curves and their CSV export, the animation's current and force arrow, and the signed forces.
   ADCS input: attach_offset (how far below the satellite centre of mass the tether is attached, m)
@@ -1519,6 +1768,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.profile = CurrentProfileTab(self)
         self.adcs = AdcsTorqueTab(self)
         self.animation = AnimationTab(self)
+        self.deployment = DeploymentTab(self)
+        self.deployment_result = None
         self.vib_worker = None
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.addTab(self.forces, "Forces")
@@ -1526,6 +1777,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self.adcs, "ADCS torque")
         self.tabs.addTab(self.iv, "IV curves")
         self.tabs.addTab(self.animation, "Animation")
+        self.tabs.addTab(self.deployment, "Deployment")
         self.tabs.addTab(self.positions, "Positions")
         self.tabs.addTab(self.environment, "Environment")
 
@@ -1577,7 +1829,57 @@ class MainWindow(QtWidgets.QMainWindow):
             self._handle(line)
         finally:
             self.panel.refresh()
+            self.deployment.refresh_fields()
             self.update_stale()
+
+    def set_deploy_param(self, key, text):
+        """Apply an edit made in the Deployment tab's inputs."""
+        try:
+            self.console.write(apply_deploy_param(self.deployment.dp, key, text), GREEN)
+        except ValueError as e:
+            self.console.write(f"Error: {e}", RED)
+            self.deployment.refresh_fields()
+            self.deployment.mark_bad(key)
+        else:
+            self.deployment.refresh_fields()
+
+    def deploy_clicked(self):
+        self.console.echo("deploy")
+        self._safe(self.cmd_deploy)
+
+    def cmd_deploy(self):
+        """Deploy the tether straight down through the barber pole with the current inputs."""
+        try:
+            d = run_deployment(self.params, self.deployment.dp)
+        except ValueError:
+            raise
+        except Exception:
+            self.on_failed(traceback.format_exc())
+            return
+        c = self.console
+        c.write("Deployment computed.", GREEN)
+        for line in deployment_summary_lines(d):
+            c.write("  " + line)
+        c.write("  play / pause / speed <x> control playback; 'depexport' writes the time series to CSV.", MUTED)
+        self.deployment_result = d
+        self.deployment.show_result(d)
+        self.tabs.setCurrentWidget(self.deployment)
+
+    def cmd_depexport(self, args=None):
+        if getattr(self, "deployment_result", None) is None:
+            raise ValueError("no deployment yet. Type 'deploy' first.")
+        head, rows = deployment_rows(self.deployment_result)
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        path = os.path.join(OUTPUT_DIR, config.DEPLOY_CSV)
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(head)
+            w.writerows(rows)
+        self.console.write(f"Wrote {path}", GREEN)
+
+    def motion_tab(self):
+        """The player that play / pause / speed apply to: the deployment's when that tab is showing."""
+        return self.deployment.player if self.tabs.currentWidget() is self.deployment else self.animation
 
     def set_param(self, key, text):
         """Apply an edit made in the inputs panel."""
@@ -1656,8 +1958,10 @@ class MainWindow(QtWidgets.QMainWindow):
             "torque": lambda a: self.cmd_torque(),
             "ivexport": self.cmd_ivexport,
             "animate": lambda a: self.cmd_animate(),
-            "play": lambda a: self.animation.play(),
-            "pause": lambda a: self.animation.pause(),
+            "deploy": lambda a: self.cmd_deploy(),
+            "depexport": self.cmd_depexport,
+            "play": lambda a: self.motion_tab().play(),
+            "pause": lambda a: self.motion_tab().pause(),
             "speed": self.cmd_speed,
             "point": self.cmd_point,
             "bias": self.cmd_bias,
@@ -1684,11 +1988,20 @@ class MainWindow(QtWidgets.QMainWindow):
             val = getattr(p, key)
             vs = val if isinstance(val, str) else f"{val:g}"
             self.console.write(f"  {key:<11} {label:<24} {vs} {unit}")
+        self.console.write("Deployment inputs (also on the Deployment tab)")
+        for key, (label, unit, _, _, _) in DEPLOY_PARAM_INFO.items():
+            val = getattr(self.deployment.dp, key)
+            vs = val if isinstance(val, str) else f"{val:g}"
+            self.console.write(f"  {key:<16} {label:<34} {vs} {unit}")
 
     def cmd_set(self, args):
         if len(args) != 2:
             raise ValueError("usage: set <name> <value>")
-        self.console.write(apply_param(self.params, args[0].lower(), args[1]), GREEN)
+        key = args[0].lower()
+        if key in DEPLOY_PARAM_INFO:
+            self.console.write(apply_deploy_param(self.deployment.dp, key, args[1]), GREEN)
+            return
+        self.console.write(apply_param(self.params, key, args[1]), GREEN)
 
     # ---- guided setup ----
     def start_wizard(self):
@@ -1737,7 +2050,9 @@ class MainWindow(QtWidgets.QMainWindow):
         c = self.console
         c.write(f"Tether: {p.material}, {p.length:g} m, {p.diameter * 1e3:g} mm diameter")
         c.write(f"  linear density mu      = {m['mu_kg_m']:.4g} kg/m")
-        c.write(f"  gravity-gradient T     = {m['tension_N']:.4g} N")
+        c.write(f"  tether mass            = {m['tether_mass_kg']:.4g} kg")
+        c.write(f"  gravity-gradient T     = {m['tension_N']:.4g} N at the satellite (incl. tether mass), "
+                f"{m['tension_end_N']:.4g} N at the end mass")
         c.write(f"  transverse wave speed  = {m['wave_speed_mps']:.4g} m/s")
         c.write(f"  transverse f1          = {m['f_transverse_Hz'][0]:.4g} Hz  (f_n = n * f1)")
         c.write(f"  longitudinal f         = {m['f_longitudinal_Hz']:.4g} Hz")
@@ -1880,7 +2195,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def cmd_speed(self, args):
         if len(args) != 1:
             raise ValueError("usage: speed <multiplier>, e.g. speed 0.5")
-        self.animation.set_speed(float(args[0]))
+        self.motion_tab().set_speed(float(args[0]))
 
     # ---- selection ----
     def cmd_point(self, args):
