@@ -2,7 +2,7 @@
 
 This document walks through every calculation in the `tether_mechanics` package, in the order the simulation uses them. Equations are given in the form used in the code, with the file each one lives in.
 
-A few of the calculations are called from outside the package (`tether_current_determination.py` for the current model, `Tether_Data_Sim.py` for the tension and Lorentz force). They are included here because the package depends on them, and are marked **(external)**.
+A few of the calculations are called from outside the package (`tether_current_determination.py` for the current model, `Tether_Data_Sim.py` for the tension and Lorentz force). They are included here because the package depends on them, and are marked **(external)**. Section 2 shows how the `Physics` package and `Tether_Data_Sim.py` connect to the rest of the pipeline.
 
 ## Contents
 
@@ -19,6 +19,7 @@ A few of the calculations are called from outside the package (`tether_current_d
 11. [Transverse vibration](#11-transverse-vibration)
 12. [Deployment](#12-deployment)
 13. [Assumptions and limitations](#13-assumptions-and-limitations)
+14. [Data simulation script and the `Physics` package](#14-data-simulation-script-and-the-physics-package)
 
 ---
 
@@ -41,6 +42,8 @@ The reference bearing used for "signed force" is the direction of the force prod
 
 ## 2. Pipeline overview
 
+### 2.1 Core pipeline (`tether_mechanics`)
+
 ```
 Params ──► orbit_elements ──► orbit (positions, velocity, plasma, B-field)
                                       │
@@ -57,6 +60,52 @@ deployment is self-contained: it needs only the tether, end mass and orbit altit
 ```
 
 `simulation.run_engine` ties the first three stages together. For every orbit point it sweeps the bias voltage, finds the current profile, converts it to force per metre, and integrates along the tether. The orbit and environment depend on neither the tether nor the bias, so they are cached (`orbit_cache_key`) and reused unless the orbit or time grid changes. Orbit points are independent, so they are evaluated in parallel worker processes when `USE_PARALLEL` is on.
+
+### 2.2 How the external files plug in
+
+The external files supply the physics models that the stages above call. `Tether_Data_Sim.py` is both a **library** (its `tether_modal_analysis` and `lorentz_force` are used by `vibration.py` and `forces.py`) and a **stand-alone driver** with its own `main()` that runs the same models over an orbit and writes CSV data.
+
+```
+                         ┌──────────────────────────────────────────────┐
+                         │  Tether_Data_Sim.py  (library + driver)      │
+                         │  tether_modal_analysis · lorentz_force       │
+                         │  preamp model · analyze_iv_curve · main()    │
+                         └───────┬───────────────┬──────────────┬───────┘
+                 orbit points    │ env lookups   │ EMF, current │ tension, force
+                                 ▼               ▼              ▼
+ Physics/TetherSim.py      iri_wmm_determination.py   tether_current_determination.py
+ (orbit propagation)       (IRI: ne, Te, Ti           (get_motional_emf,
+   │        │               WMM: Bn, Be, Bd)           oml_tether_current,
+   │        │                       ▲                  equivalent_ion_mass)
+   │        │                       │                          ▲
+   │        └─► MagFieldCalc.py ──► wmm                        │
+   │                                                           │
+   └─► FinalTetherCurrentModels/CurrentCalc.py ────────────────┘
+        (wraps IRI + WMM + EMF + OML into one call;
+         zeroed by Tether_Data_Sim.py so the orbit stays two-body)
+
+ Physics/analysis.py: stand-alone orbit-element conversion checks (not in the chain)
+
+ Library use by the core package:
+   tether_current_determination.oml_tether_current ──► forces.py, vibration.py   (§6)
+   Tether_Data_Sim.lorentz_force                   ──► forces.py                 (§7)
+   Tether_Data_Sim.tether_modal_analysis           ──► vibration.py              (§10)
+
+ Driver use (Tether_Data_Sim.main):
+   TetherSim orbit ► per point: IRI/WMM ► V_emf ► sweep V_bias: OML current ► preamp
+        ► lorentz_force ► CSVs ► analyze_iv_curve ► recovered plasma parameters
+```
+
+| File | Role | Used by |
+|---|---|---|
+| `Tether_Data_Sim.py` | Driver and library: modal analysis, Lorentz force, preamp model, I-V analysis, CSV output | run directly; `forces.py`, `vibration.py` |
+| `Physics/TetherSim.py` | Orbit propagation using modified equinoctial elements, with lat/lon/alt, velocity and direction at each step | `Tether_Data_Sim.main` |
+| `Physics/MagFieldCalc.py` | Thin wrapper around the WMM model, called once per `TetherSim` step | `TetherSim` |
+| `Physics/FinalTetherCurrentModels/CurrentCalc.py` | Bundles IRI, WMM, EMF and OML into one `calculate()` call | `TetherSim` (disabled by `Tether_Data_Sim`) |
+| `.../iri_wmm_determination.py` | `get_iri_parameters` ($n_e$, $T_e$, $T_i$, $T_n$) and `get_wmm_parameters` ($B_N$, $B_E$, $B_D$, $B_T$) | `CurrentCalc`, `Tether_Data_Sim.main` |
+| `.../tether_current_determination.py` | `get_motional_emf`, `oml_tether_current`, `equivalent_ion_mass` (sections 5 and 6) | `CurrentCalc`, `Tether_Data_Sim.main`, core package |
+| `.../trajectory.py` | Loads a lat/lon CSV and computes velocity components from consecutive points | not used by the chain above |
+| `Physics/analysis.py` | Keplerian and equinoctial to Cartesian conversions and position comparison | not used by the chain above |
 
 ---
 
@@ -88,6 +137,8 @@ with $J_2 = 1.08263\times10^{-3}$ and $R_{eq} = 6378137$ m. If $|\cos i| > 1$ no
 
 The orbit is propagated as two-body motion (the tether's force on the satellite is switched off). It is propagated at a step $\Delta t_{prop} = \max(\text{step\_s}, \text{prop\_s})$. If that is coarser than `step_s`, the latitude, longitude, altitude, direction and speed are linearly interpolated onto the `step_s` grid (longitude is unwrapped first so there is no jump at the $\pm180^\circ$ wrap).
 
+`Physics/TetherSim.py` is the equivalent propagator for the data simulation script (section 14.1): it integrates modified equinoctial elements $(a, f, g, h, k, L)$ with the Gauss variational equations, and converts to latitude and longitude using the WGS84 ellipsoid radius and the Earth's rotation ($7.2921\times10^{-5}$ rad/s).
+
 ### 3.4 Direction of travel
 
 At each orbit point the velocity components are
@@ -110,6 +161,8 @@ At each looked-up orbit point the code retrieves:
 
 - from **IRI**: electron density $n_e$, electron temperature $T_e$ (and ion temperature $T_i$);
 - from **WMM**: the magnetic field components $B_N$, $B_E$, $B_D$.
+
+In the `Physics` package these two lookups are `get_iri_parameters` and `get_wmm_parameters` in `iri_wmm_determination.py`.
 
 Lookups are slow, so they are done every `lookup_s` seconds (every `stride = round(lookup_s / step_s)` orbit points, plus the last point) and interpolated in between:
 
@@ -479,3 +532,39 @@ $$T_{snap} = v_{end}\sqrt{k_{teth}\, m_e} \qquad k_{teth} = \frac{EA}{L}$$
 - **Vibration:** the cycle-mean force is removed by default, so only the oscillating response is modelled, not the slow drift.
 - **Deployment:** one-dimensional (no libration), with only the end ballast as inertia (deployed tether mass neglected). The pole formula is only meaningful while $T_0 > \lambda v^2$.
 - **Altitude:** limited to 100 to 1000 km by the ion composition table.
+- **`CurrentCalc.py` call signature:** `CurrentCalc.calculate` calls `oml_tether_current` without the `alt` argument that the function now requires, so `TetherSim` would fail if run with the real `CurrentCalc`. `Tether_Data_Sim.py` avoids this by replacing `calculate` with a stub.
+- **Redundant lookups in `TetherSim.step`:** it still calls the WMM model every step even when `CurrentCalc` is stubbed, and `Tether_Data_Sim.main` then repeats the IRI and WMM lookups per orbit point.
+- **Plasma potential:** fixed at $V_{plasma} = 0$ in both `CurrentCalc` and `Tether_Data_Sim.main`.
+
+---
+
+## 14. Data simulation script and the `Physics` package
+
+Files: `Tether_Data_Sim.py`, `Physics/` (see the table in section 2.2)
+
+`Tether_Data_Sim.py` is a command-line driver that reuses the models above to produce I-V sweeps and then tests whether the plasma parameters can be recovered from them.
+
+### 14.1 Run sequence
+
+1. **Prompts:** tether length, satellite mass, end mass, material (aluminium, copper or custom $\rho$ and $E$), duration, time step, and the bias sweep (`vmin`, `vmax`, number of points). The orbit is fixed in the script (628 km, inclination 97.9°, circular, 1 Jan 2026).
+2. **Tether properties:** `tether_modal_analysis` (section 10) gives the tension, wave speed and transverse and longitudinal frequencies. Written to `tether_properties.csv` and `tether_modes.csv`.
+3. **Orbit:** `TetherSim` propagates the orbit (section 3.3). `CurrentCalc.calculate` is replaced with a stub returning zeros, so there is no tether force on the orbit and every orbit point is independent of the bias.
+4. **Direction check:** `orbit_velocity_directions` reverses any velocity direction that points against the motion to the next point (section 3.4).
+5. **Per orbit point:** IRI and WMM lookups, then $V_{emf}$ (section 5) and the equivalent ion mass $m_{i,eq}$ at that altitude (section 6.6).
+6. **Per bias value:** `oml_tether_current` gives the current profile $I(s)$ (section 6), the endpoint current goes through the preamp model (section 6.7), and `lorentz_force` gives the force per metre at 10 points along the tether (section 7).
+7. **Outputs:** one `voltage_sweep_point_*.csv` per orbit point, plus `Simulated_Current_Telemetry.csv`, `Tether_Force_Telemetry.csv` and `plasma_parameters.csv` in `data_handling_tether/`.
+
+### 14.2 Plasma parameter recovery (`analyze_iv_curve`)
+
+Each orbit point's measured I-V curve (clipped samples masked out) is analysed in stages, with collecting area $A = 2\pi r L$:
+
+| Quantity | Method |
+|---|---|
+| $V_{float}$ | first negative-to-positive zero crossing, linearly interpolated |
+| Ion branch | for $V \le V_{float} - 2$ V, fit $I_i^2 = s\,(V_{int} - V)$; then $n_i = \dfrac{\pi}{A}\sqrt{\dfrac{s\, m_{i,eq}}{2e^3}}$ |
+| $V_{plasma}$ | midpoint of the steepest $dI_e/dV$ step above $V_{float}$, where $I_e = I - I_i$ |
+| $T_e$ | slope $p$ of $\ln I_e$ against $V$ in the retardation region: $T_{e,eV} = 1/p$ |
+| $n_e$ | for $V \ge V_{plasma} + 1$ V, fit $I_e^2 = p\,V + q$; then $n_e = \dfrac{\pi}{A}\sqrt{\dfrac{p\, m_e}{2e^3}}$ |
+| Debye length | $\lambda_D = \sqrt{\epsilon_0 T_{e,eV}/(n\, e)}$, using $n_e$ (or $n_i$ if $n_e$ failed) |
+
+Failed steps leave NaN and add a flag to the `status` column. The same row also stores the IRI "true" $n_e$, $T_e$ and $V_{emf}$ used to generate the curve, so recovered values can be compared against the inputs.
