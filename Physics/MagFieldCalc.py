@@ -1,3 +1,13 @@
+"""
+Filename: CurrentCalc.py
+Author: Areeb Nokhez
+Date: 2026-12-16
+
+Version 1.0
+Updated Author:
+Updated:
+"""
+
 from wmm import wmm_calc
 from datetime import datetime
 

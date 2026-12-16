@@ -1,14 +1,30 @@
 """
-Lorentz force per metre along the tether.
+Filename: forces.py
+Author: Areeb Nokhez
+Date: 2026-12-16
 
-Current sign convention used throughout the package: positive current flows UP the tether (towards the
-satellite, away from the end mass); negative current flows down. oml_tether_current returns it that way,
-and the reference bearing is the direction of the force for positive (upward) current.
+Version 1.0 
+Updated Author:
+Updated: 
 
-current_profile / tether_current_profiles   the current along the tether that the force model uses
-point_forces       the bias sweep and the forces at ONE orbit point (runs in a worker process)
-travel_bearings / along_cross_components   resolve force bearings into the along-track / cross-track frame
-mean_force_per_metre / end_mass_force_per_metre   sweep-averaged and end-of-tether forces
+Lorentz force per metre of length across the whole tether.
+
+Critical functionality to determine the torque induced by the tether on the larger satellite
+where this provides the key outputs we use for modelling dynamic behaviour of the tether.
+
+Sign convention follows the same used throughout the entire design of the satellite where,
+
+    - positive x is along track and follows trajectory of satellite
+    - positive y is cross track and left face of satellite
+    - positive z is up from Earth surface (positive current is defined this way)
+
+This code has a number of functions that are relevant summarised below:
+
+current_profile / tether_current_profiles           the current along the tether that the force model uses
+travel_bearings / along_cross_components            resolve force bearings into the along-track / cross-track frame
+mean_force_per_metre / end_mass_force_per_metre     sweep-averaged and end-of-tether forces, used for further analytical solving 
+                                                    and potential debugging wherever relevant
+point_forces                                        the bias sweep and the forces at ONE orbit point (runs in a worker process)
 """
 
 import numpy as np
@@ -29,99 +45,132 @@ from .utils import scalar
 
 
 def current_profile(out):
-    """Current along the tether (evenly spaced, s = 0 to L) from an oml_tether_current result, positive up the
-    tether (towards the satellite). Uniform and equal to the endpoint current unless config.ATTENUATE_CURRENT
-    is True."""
+    """
+    Governs what type of current profile is being used across the tether based on configuration
+    chosen. If ATTENUATE_CURRENT is set to True, this function returns the full varying current
+    profile across tether length (more computationally expensive, however more accurately reflects)
+    tether behaviour. If ATTENUATE_CURRENT is set to False, current profile across tether is unifrom
+    and equal to the endpoint current.
+    """
     if config.ATTENUATE_CURRENT:
         return np.asarray(out[6], dtype=float).ravel()
     return np.full(2, scalar(out[5]))
 
 
 def tether_current_profiles(r, i, V_list=None):
-    """Current along the tether that the force model uses at orbit point i, for each bias in V_list
-    (default: the whole sweep). It repeats the oml_tether_current call made in point_forces with the inputs
-    of that run (including the altitude of the orbit point, which sets the equivalent ion mass), so it
-    reproduces the profile the forces were computed from (uniform and equal to the endpoint current when
-    config.ATTENUATE_CURRENT is False).
-    Returns (s, I, I_end): positions along the tether (m), I[j, k] = current (A, + up the tether) at s[k] for bias j,
-    and the endpoint current for each bias. Returns None where there is no current (zero motional EMF)."""
+    """
+    The tether current is known to vary along the length of the tether even at the same orbit 
+    point and bias due to the affects of OML theory. This function calculates and returns 
+    the current distribution across the full length of the tether for multiple bias voltages 
+    at a particular orbit point.
+    """
+    
     p = r.p
     pt = r.cache.pts[i]
     radius = p.diameter / 2.0
-    alt = scalar(pt.alt)                            # km, as equivalent_ion_mass expects
-    V_emf = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)[0]
-    V_list = r.V_bias if V_list is None else np.atleast_1d(V_list)
+    alt = scalar(pt.alt)                                                               # retrieves the simulation parameters
+                                                                                       # and environmental conditions 
+    V_emf = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)[0]  # including emf induced across tether length
+    
+    V_list = r.V_bias if V_list is None else np.atleast_1d(V_list)  # determines bias voltage to evaluate for
     prof, end = [], []
     try:
         for Vb in V_list:
-            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius, alt)
+            out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius, alt) 
             prof.append(current_profile(out))
-            end.append(scalar(out[5]))
-    except UnboundLocalError:                       # the model returns nothing when the EMF is zero
+            end.append(scalar(out[5]))      # solves for tether current profile across the tether length
+    except UnboundLocalError:               # does not solve if EMF is 0 as it results in NaN        
         return None
     prof = np.array(prof)
     return np.linspace(0.0, p.length, prof.shape[1]), prof, np.array(end)
 
 
 def travel_bearings(pts):
-    """Bearing (rad, clockwise from true north) of the direction of travel at every orbit point."""
+    """
+    Determines the direction of satellite travel at every orbital point ensuring
+    that in future we can solve the Lorentz Force induced into along track
+    and cross track components.
+    
+    theta = arctan(v_east/v_north)
+    """
     return np.array([np.arctan2(scalar(pt.v_east), scalar(pt.v_north)) for pt in pts])
 
 
 def along_cross_components(f_mag, f_dir_deg, travel_bearing):
-    """Signed force per metre in the local frame: x = along-track (+ = direction of travel),
-    y = cross-track (+ = left of travel). f_dir_deg is the force bearing (deg from true north) and
-    travel_bearing the direction of travel (rad), broadcastable against it. A zero force gives exactly
-    zero components even where its direction is undefined."""
+    """
+    Resolves Lorentz Force into along track and cross track components. Here along track
+    is positive in the direction of satellite travel (+x), and cross track is positive
+    in the left direction of travel (+y). The force bearing is direction of force measured 
+    relative to true north, where relative angle of force to travel direction is,
+    
+    alpha = f_dir_deg - travel_bearing
+    
+    And thus signed force directions are,
+    
+    Fx = Fcos(alpha)
+    Fy = -Fsin(alpha)
+    """
     relative = np.radians(f_dir_deg) - travel_bearing
-    qx = np.where(f_mag == 0.0, 0.0, f_mag * np.cos(relative))
-    qy = np.where(f_mag == 0.0, 0.0, -f_mag * np.sin(relative))
+    qx = np.where(f_mag == 0.0, 0.0, f_mag * np.cos(relative))      # where statement forces zero force to 
+    qy = np.where(f_mag == 0.0, 0.0, -f_mag * np.sin(relative))     # produce 0 components
     return qx, qy
 
 
 def mean_force_per_metre(r):
-    """Sweep-averaged force per metre (N/m) at every orbit point and force point, shape (n_orb, n_pts).
-    Each force is resolved along the orbit point's reference bearing (+ = the direction for upward
-    current), then averaged over the bias sweep. NaN where there is no force data."""
+    """
+    Calculates the average signed Lorentz Force per metre along the entire bias 
+    voltage sweep. Kind of just used for verification and get a simplified understanding
+    of tether behaviour
+    """
     f_signed = r.f_mag * np.cos(np.radians(r.f_dir - r.ref_bearing[:, None, None]))
-    return bias_average(f_signed, r.V_bias)
+    return bias_average(f_signed, r.V_bias)     # determines average force for every orbital position
+                                                # and every point along the tether
 
 
 def end_mass_force_per_metre(r):
-    """Force per metre (N/m) at the end-mass end of the tether (s = L, where the endpoint current is
-    measured and where the animation's force arrow acts), for every orbit point and bias, shape
-    (n_orb, n_bias): B_perp x I_end, where B_perp = |l x B| in T = N/m per A for a vertical tether.
-    Signed: + = along each orbit point's reference bearing (the direction for upward current), so an upward
-    (positive) endpoint current gives a positive value.
-    NaN where there is no current (zero motional EMF)."""
+    """
+    Calculate Lorentz force per metre length at the end mass end of the tether. Used
+    to analytically determine deflection of endmass relative to the satellite. 
+    """
     B_perp = np.hypot(r.env["Bn"], r.env["Be"]) * 1e-9
     return B_perp[:, None] * r.iv_Iend
 
 
 def iv_limits():
-    """(low, high) current limits (A, + up the tether) used by the I-V analysis. The preamp's range is defined
-    for current positive DOWN the tether, so it is mirrored here."""
+    """
+    Determine current that are clipped due to I-V Curve analysis. This is determined
+    by maximum, minimum voltage that can be determined, offset as well as gain set by
+    the circuit. Don't be concerned over this by setting PREAMP_CLIPPING to FALSE
+    where clip range is much beyond what is to be expected
+    """
     if config.PREAMP_CLIPPING:
         return (-(V_MEASURE_MAX - V_MEASURE_OFFSET) / V_MEASURE_GAIN,
                 -(V_MEASURE_MIN - V_MEASURE_OFFSET) / V_MEASURE_GAIN)
-    return -1e3, 1e3                                  # far beyond any real current: nothing counts as clipped
+    return -1e3, 1e3
 
 
 def point_forces(args):
-    """Everything run_engine does for ONE orbit point: the bias sweep and the forces.
-    lorentz_force is called once per point with a unit current; the force per metre at each force point is
-    then |I| x (that result), with the direction flipped for negative current.
-
-    Current is positive UP the tether, and so is lorentz_force's: its direction and bearing_pos_current_deg are
-    for upward current."""
+    """
+    This is everything that the solver should be doing for one orbit point, namely
+    solving for the current across an entire sweep, determining the force along length
+    of tether.
+    
+    lorentz_force is solved once per force point with a unit current, where force per 
+    metre length is simply 
+    
+    f = |I| x g_pos, 
+    
+    where g_pos is the force per metre per ampere and direction of force changing depending
+    on direction of current.
+    """
     i, pt, p, V_bias = args
     radius = p.diameter / 2.0
-    alt = scalar(pt.alt)                              # km, as equivalent_ion_mass expects
-    n_pts, n_v = p.points, len(V_bias)
-    s_pts = (np.arange(n_pts) + 0.5) * p.length / n_pts
-    V_emf, _, _, _ = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length)
+    alt = scalar(pt.alt)                              
+    n_pts, n_v = p.points, len(V_bias)                  # extract key inputs
+    s_pts = (np.arange(n_pts) + 0.5) * p.length / n_pts # positions along tether where force will be evaluated
+    V_emf, _, _, _ = get_motional_emf(pt.v_north, pt.v_east, pt.Bn, pt.Be, pt.Bd, p.length) # obtain emf
 
-    res = SimpleNamespace(
+    res = SimpleNamespace(                              # result storage
         i=i, skipped=False, warning=None, ref_bearing=np.nan,
         f_mag=np.full((n_v, n_pts), np.nan), f_dir=np.full((n_v, n_pts), np.nan),
         iv_I=np.full(n_v, np.nan), iv_Iend=np.full(n_v, np.nan),
@@ -132,11 +181,14 @@ def point_forces(args):
                  V_emf=scalar(V_emf), V_float=np.nan))
 
     try:
-        for j, Vb in enumerate(V_bias):
+        for j, Vb in enumerate(V_bias):             # perform bias sweeps
             out = oml_tether_current(Vb, pt.ne, pt.Te, 0, V_emf, p.length, radius, alt)
             I = current_profile(out)
             res.iv_Iend[j] = scalar(out[5])
-            # The preamp model is defined for current positive DOWN the tether: negate on the way in and out.
+            
+            # The preamp model was defined a long time ago and hence uses previous coordinate systems
+            # where it is defined for current positive DOWN the tether: negate on the way in and out.
+            
             res.iv_I[j] = (-derive_current_from_voltage(preamp_transfer_function(-res.iv_Iend[j]))
                            if config.PREAMP_CLIPPING else res.iv_Iend[j])
             if j == 0:
@@ -149,9 +201,11 @@ def point_forces(args):
                 if np.isfinite(unit["emf_ratio"]) and abs(unit["emf_ratio"] - 1.0) > EMF_CHECK_TOL:
                     res.warning = (f"WARNING: predicted v x B . L is {unit['emf_ratio']:.3g}x V_emf. "
                                    "Check B units / tether direction in lorentz_force().")
-            I_pts = np.interp(s_pts, np.linspace(0.0, p.length, I.size), I)
-            res.f_mag[j] = np.abs(I_pts) * g_pos
-            res.f_dir[j] = np.where(I_pts >= 0.0, d_pos, (d_pos + 180.0) % 360.0)
+            I_pts = np.interp(s_pts, np.linspace(0.0, p.length, I.size), I) # interpolates current distribution to 
+                                                                            # positions where Lorentz Force is determined
+            res.f_mag[j] = np.abs(I_pts) * g_pos                            # calculates the actual force magnitude per metre
+            res.f_dir[j] = np.where(I_pts >= 0.0, d_pos, (d_pos + 180.0) % 360.0)   # direction assignment
     except UnboundLocalError:                        # the model returns nothing when the EMF is zero
         res.skipped = True
-    return res
+    return res          # returns the complete force and current results for that
+                        # orbital point 

@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """
-Tether Mechanics Console
+Filename: Tether_Visualiser.py
+Author: Areeb Nokhez
+Date: 2026-12-16
+
+Version 1.0 
+Updated Author:
+Updated: 
+
+
+ Mechanics Console
 ========================
 A desktop application for exploring the Lorentz forces on an electrodynamic
 tether. Edit the inputs in the panel at the top left (or type commands into the
@@ -97,6 +106,10 @@ from tether_mechanics import (
     deployment_summary_lines, deployment_rows,
 )
 from tether_mechanics.utils import scalar
+
+from tether_mechanics.deployment import (
+    parse_wraps_schedule, format_wraps_schedule, check_stage_triggers, suggest_next_stage,
+)
 
 # ----------------------------------------------------------------------------
 # Theme
@@ -1278,6 +1291,13 @@ def build_deployment_plots(fig, d):
         a0.axhline(-d.brake_start, color=ORANGE, lw=0.8, ls=":")
         a0.annotate("pole acts from here", (-0.95, -d.brake_start), xytext=(0, 4), textcoords="offset points",
                     color=ORANGE, fontsize=8)
+    
+    if d.wraps_by == "length":
+        for x, w in d.schedule:
+            a0.axhline(-x, color=PURPLE, lw=0.7, ls=":")
+            a0.annotate(f"{w:g} wraps", (0.95, -x), xytext=(0, 3), textcoords="offset points", ha="right",
+                    color=PURPLE, fontsize=7)
+    
     a0.add_patch(Rectangle((0.15, 0.0), 0.35, 0.1 * L, fc=PANEL, ec=ORANGE, lw=1.5))          # barber pole
     a0.annotate("barber pole", (0.5, 0.05 * L), xytext=(4, 0), textcoords="offset points", color=ORANGE,
                 fontsize=8, va="center")
@@ -1292,9 +1312,17 @@ def build_deployment_plots(fig, d):
     a1 = fig.add_subplot(gs[0, 1])
     style_axes(a1)
     a1.plot(d.t, d.v, color=GREEN)
+    if np.ptp(d.n_wraps[d.moving]) > 0:
+        a1w = a1.twinx()
+        a1w.step(d.t[d.moving], d.n_wraps[d.moving], where="post", color=PURPLE, lw=1.0)
+        a1w.set_ylabel("wraps", fontsize=8, color=PURPLE)
+        a1w.tick_params(colors=MUTED, labelsize=8)
+        for sp in a1w.spines.values():
+            sp.set_color(GRID)
     a1.set_ylabel("speed (m/s)", fontsize=8)
     a1.set_xlabel("time (s)", fontsize=8)
-    a1.set_title("Deployment speed", color=TEXT, fontsize=10)
+    a1.set_title("Deployment speed (purple: wraps)" if np.ptp(d.n_wraps[d.moving]) > 0 else "Deployment speed",
+                 color=TEXT, fontsize=10)
     h.cur1 = a1.axvline(d.t[0], color="white", lw=0.8)
 
     # ---- speed against deployed length, with the speed above which the pole's multiplier does not apply ----
@@ -1315,8 +1343,8 @@ def build_deployment_plots(fig, d):
     style_axes(a3)
     a3.plot(d.l[m], d.T0[m] * 1e3, color=ACCENT, label="T0: natural tension (drive)")
     a3.plot(d.l[m], d.tension[m] * 1e3, color=ORANGE, label="tension in the tether (pole + friction)")
-    if d.amplification > 1.0:
-        cap = np.where(d.l >= d.brake_start, d.T0 * d.amplification, np.nan)
+    if np.max(d.amp_arr) > 1.0:
+        cap = np.where(d.l >= d.brake_start, d.T0 * d.amp_arr, np.nan)
         a3.plot(d.l[m], cap[m] * 1e3, color=MUTED, ls="--", lw=1.0, label="holding capacity T0 x multiplier")
     a3.set_ylabel("tension (mN)", fontsize=8)
     a3.set_xlabel("deployed length (m)", fontsize=8)
@@ -1351,7 +1379,8 @@ def update_deployment_frame(h, d, k):
     else:
         state = "end of the tether reached" if d.reached_end else "stopped, held by the barber pole"
     h.txt.set_text(f"t = {d.t[k]:.1f} s   {state}\nlength {l:.2f} m   speed {v:.3f} m/s\n"
-                   f"tension {d.tension[k] * 1e3:.4f} mN   (natural tension T0 {d.T0[k] * 1e3:.4f} mN)")
+                   f"tension {d.tension[k] * 1e3:.4f} mN   (natural tension T0 {d.T0[k] * 1e3:.4f} mN)\n"
+                   f"barber pole: {d.n_wraps[k]:g} wraps (multiplier x{d.amp_arr[k]:.3g})")
     h.cur1.set_xdata([d.t[k]])
     h.dot2.set_data([l], [v])
     h.cur3.set_xdata([l])
@@ -1428,9 +1457,13 @@ class DeploymentTab(QtWidgets.QWidget):
                 else:
                     w = QtWidgets.QLineEdit()
                     w.editingFinished.connect(lambda k=key: self.commit(k, self.fields[k].text()))
+                    if key == "wraps_schedule":
+                        w.setPlaceholderText("e.g. 100:1, 200:2   (m or s : wraps)")
                 self.fields[key] = w
                 form.addRow(label + (f" ({unit})" if unit and unit != "yes/no" else ""), w)
             lay.addWidget(box)
+            if title == "Barber pole":
+                lay.addWidget(self.build_stage_box())
         self.shared = QtWidgets.QLabel("")
         self.shared.setWordWrap(True)
         self.shared.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
@@ -1457,6 +1490,113 @@ class DeploymentTab(QtWidgets.QWidget):
     def commit(self, key, text):
         self.win.set_deploy_param(key, text)
 
+        # ---- wraps stages: a table with any number of rows ----
+    def build_stage_box(self):
+        box = QtWidgets.QGroupBox("Wraps stages (change the wraps during deployment)")
+        v = QtWidgets.QVBoxLayout(box)
+        form = QtWidgets.QFormLayout()
+        combo = QtWidgets.QComboBox()
+        combo.addItems(list(DEPLOY_CHOICES["wraps_by"]))
+        combo.activated[str].connect(lambda text: self.commit("wraps_by", text))
+        self.fields["wraps_by"] = combo
+        form.addRow("Stages trigger on (constant = no stages)", combo)
+        v.addLayout(form)
+        self.stage_hint = QtWidgets.QLabel("")
+        self.stage_hint.setWordWrap(True)
+        self.stage_hint.setStyleSheet(f"color:{MUTED}; font-size:8pt;")
+        v.addWidget(self.stage_hint)
+        self.stage_table = QtWidgets.QTableWidget(0, 2)
+        self.stage_table.setMinimumHeight(150)
+        self.stage_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.stage_table.itemChanged.connect(self.on_stage_edited)
+        v.addWidget(self.stage_table)
+        buttons = QtWidgets.QHBoxLayout()
+        for text, fn in (("Add stage", self.add_stage), ("Remove selected", self.remove_stage),
+                         ("Clear all", self.clear_stages)):
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            buttons.addWidget(b)
+        v.addLayout(buttons)
+        return box
+
+    def current_stages(self):
+        try:
+            return parse_wraps_schedule(self.dp.wraps_schedule)
+        except ValueError:
+            return []
+
+    def refresh_stage_table(self):
+        by = self.dp.wraps_by
+        stages = self.current_stages()
+        self._updating = True
+        try:
+            self.stage_table.setRowCount(len(stages))
+            for r, row in enumerate(stages):
+                for c, val in enumerate(row):
+                    item = QtWidgets.QTableWidgetItem(f"{val:g}")
+                    item.setTextAlignment(QtCore.Qt.AlignCenter)
+                    self.stage_table.setItem(r, c, item)
+            first = {"length": "Deployed length reached (m)", "time": "Time since release (s)"}.get(
+                by, "Trigger (choose length or time)")
+            self.stage_table.setHorizontalHeaderLabels([first, "Wraps from then on"])
+        finally:
+            self._updating = False
+        if by == "constant":
+            self.stage_hint.setText("Stages are off: the pole keeps the starting wraps set above. Press Add stage "
+                                    "(or choose length or time) to change the wraps during deployment.")
+        else:
+            what = "deployed length" if by == "length" else "time since release"
+            tail = f" Length stages must be shorter than the tether ({self.win.params.length:g} m)." if by == "length" else ""
+            self.stage_hint.setText(f"The pole starts with {self.dp.wraps:g} wraps (above). Each row sets the wraps "
+                                    f"once the {what} reaches its trigger. Add as many stages as you like; edit a "
+                                    f"cell to change it; rows sort themselves.{tail}")
+
+    def stages_from_table(self):
+        out = []
+        for r in range(self.stage_table.rowCount()):
+            try:
+                out.append((float(self.stage_table.item(r, 0).text()), float(self.stage_table.item(r, 1).text())))
+            except (ValueError, AttributeError):
+                raise ValueError(f"stage {r + 1}: enter numbers for the trigger and the wraps")
+        return sorted(out)
+
+    def on_stage_edited(self, _item):
+        if not self._updating:
+            QtCore.QTimer.singleShot(0, self.apply_stage_edits)      # after the cell editor has closed
+
+    def apply_stage_edits(self):
+        if self.dp.wraps_by == "constant":
+            self.win.set_deploy_param("wraps_by", "length")
+        try:
+            stages = self.stages_from_table()
+            check_stage_triggers(stages, self.dp.wraps_by, self.win.params.length)
+        except ValueError as e:
+            self.win.console.write(f"Error: {e}", RED)
+            self.stage_table.setStyleSheet(f"border: 1px solid {RED};")
+            return
+        self.stage_table.setStyleSheet("")
+        self.win.set_deploy_param("wraps_schedule", format_wraps_schedule(stages))
+
+    def add_stage(self):
+        stages = self.current_stages()
+        if self.dp.wraps_by == "constant":
+            self.win.set_deploy_param("wraps_by", "length")
+        try:
+            stages.append(suggest_next_stage(stages, self.dp.wraps_by, self.win.params.length, self.dp.wraps))
+        except ValueError as e:
+            self.win.console.write(f"Error: {e}", RED)
+            return
+        self.win.set_deploy_param("wraps_schedule", format_wraps_schedule(stages))
+
+    def remove_stage(self):
+        stages = self.current_stages()
+        rows = sorted({i.row() for i in self.stage_table.selectedIndexes()}) or ([len(stages) - 1] if stages else [])
+        stages = [s for i, s in enumerate(stages) if i not in rows]
+        self.win.set_deploy_param("wraps_schedule", format_wraps_schedule(stages))
+
+    def clear_stages(self):
+        self.win.set_deploy_param("wraps_schedule", "")
+
     def refresh_fields(self):
         """Show the current DeployParams values (called after any change, wherever it came from)."""
         for key, w in self.fields.items():
@@ -1466,9 +1606,10 @@ class DeploymentTab(QtWidgets.QWidget):
             elif not (w.hasFocus() and w.isModified()):
                 w.setText(val if isinstance(val, str) else f"{val:g}")
             w.setStyleSheet("")
+        self.refresh_stage_table()
 
     def mark_bad(self, key):
-        self.fields[key].setStyleSheet(f"border: 1px solid {RED};")
+        (self.stage_table if key == "wraps_schedule" else self.fields[key]).setStyleSheet(f"border: 1px solid {RED};")
 
     def update_shared(self):
         p = self.win.params
@@ -1476,7 +1617,8 @@ class DeploymentTab(QtWidgets.QWidget):
         self.shared.setText(
             f"From the main inputs: tether {p.length:g} m, {p.diameter * 1e3:g} mm {p.material} "
             f"({lam * 1e3:.3g} g/m), end mass {p.end_mass:g} kg, circular orbit at {p.altitude_km:g} km. "
-            f"The tether hangs straight down from the satellite. Launch energy is 1/2 m v^2 of the end mass; the pole "
+            f"The tether hangs straight down from the satellite. The wraps can change during deployment: choose length or "
+            f"time in 'Wraps change with' and give 'trigger:wraps' pairs, e.g. 100:1, 200:2. Launch energy is 1/2 m v^2 of the end mass; the pole "
             f"tension is T = (T0 - lambda v^2) exp(2 pi mu n cos theta) + lambda v^2 with tan theta = h / (2 pi n R).")
 
     def draw(self):
@@ -1736,7 +1878,8 @@ Input names
   Animation axes: x = along-track (+ = travel), y = cross-track (+ = left of travel), z = up.
   The force arrow flips direction (green/red) with the sign of the driving current.
   Deployment inputs (set them on the Deployment tab or with 'set'): velocity_source (direct/springs), deploy_speed,
-  spring_k, spring_x_initial, spring_x_final, wraps, friction_mu, pole_radius, pole_height, brake_start,
+  spring_k, spring_x_initial, spring_x_final, wraps, wraps_by (constant/length/time), wraps_schedule (e.g.
+  "100:1, 200:2": the wraps become 1 at 100 m, 2 at 200 m, or at 100 s / 200 s when wraps_by is time), friction_mu, pole_radius, pole_height, brake_start,
   t0_source (gravity/constant), t0_constant, include_drive (yes/no), spool_friction, sim_time.
   The tether length, end mass, material, diameter and altitude come from the main inputs.
   Current sign: positive = up the tether (towards the satellite), negative = down. Applies to the current profile,

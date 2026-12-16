@@ -1,4 +1,12 @@
 """
+Filename: Tether_Data_Sim.py
+Author: Areeb Nokhez
+Date: 2026-12-16
+
+Version 1.0
+Updated Author:
+Updated:
+
 Tether data simulation: orbit sweep of the I-V curve, plasma-parameter analysis, Lorentz force and tether modes.
 
 Current sign convention: tether current is positive UP the tether (towards the satellite) and negative down.

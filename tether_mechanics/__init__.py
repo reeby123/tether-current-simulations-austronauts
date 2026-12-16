@@ -1,15 +1,38 @@
 """
-tether_mechanics: the physics of the tether, with no GUI code.
+Filename: __init__.py
+Author: Areeb Nokhez
+Date: 2026-12-
 
-    config        mission setup and model switches
-    params        Params dataclass and apply_param
-    orbit_elements  altitude / inclination / orbit type -> orbital elements (incl. sun-synchronous inclination)
-    orbit         orbit propagation, plasma and magnetic field along it
-    forces        Lorentz force per metre, current profile, along/cross-track components
-    integration   force-point quadrature, vector totals, bias-sweep averages
-    torque        tether-induced torque and the ADCS restoring torque
-    vibration     transverse deflection of the tether under the time-varying bias
-    simulation    run_engine, which ties orbit, forces and totals together
+Version 1.0 
+Updated Author:
+Updated: 
+
+tether_mechanics:   this directory explains the mechanical behaviour of the tether
+                    due to the electrodynamic forces the tether is subject to
+                    throughout the orbit as well as an approximate model of the
+                    tether during deployment
+                    
+    config          simulation configuration and initialisation
+    
+    params          simulation parameter definition 
+    
+    orbit_elements  solves for key orbital elements based on orbit inputs
+    
+    orbit           orbit propagator based on orbital elements determining positional and environmental data
+                    throughout orbit
+                    
+    forces          determines the current profile along tether length and solves for forces per metre
+ 
+    integration     integrates the distributed tether forces to determine resultant forces and moments, 
+                    and averages results across the bias-voltage sweep
+                    
+    torque          determines torque satellite is subject to due to tether
+
+    vibration       transverse deflection of the tether under the time-varying bias
+    
+    
+    simulation      run_engine, which ties orbit, forces and totals together
+    
     deployment    barber-pole deployment of the tether (launch energy, pole tension, friction), self-contained
 """
 
@@ -34,6 +57,6 @@ from .vibration import (
 from .simulation import run_engine
 from .deployment import (
     DeployParams, DEPLOY_PARAM_INFO, DEPLOY_CHOICES, apply_deploy_param, run_deployment, simulate_deployment,
-    deployment_summary_lines, deployment_rows, spring_deploy_velocity, helix_angle, barberpole_tension,
+    deployment_summary_lines, deployment_rows, parse_wraps_schedule, spring_deploy_velocity, helix_angle, barberpole_tension,
     gravity_gradient_tension,
 )

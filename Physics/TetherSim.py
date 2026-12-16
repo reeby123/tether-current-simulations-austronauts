@@ -1,3 +1,13 @@
+"""
+Filename: TetherSim.py
+Author: Areeb Nokhez
+Date: 2026-12-16
+
+Version 1.0
+Updated Author:
+Updated:
+"""
+
 import numpy as np
 from .MagFieldCalc import MagFieldCalc
 from .FinalTetherCurrentModels.CurrentCalc import CurrentCalc

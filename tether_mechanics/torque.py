@@ -1,9 +1,20 @@
 """
-Tether-induced torque on the satellite and the restoring torque the ADCS must supply.
+Filename: torque.py
+Author: Areeb Nokhez
+Date: 2026-12-16
 
-The tether attaches attach_offset metres below the centre of mass, so the integrated Lorentz force
-acts through a lever arm. The lever arm of each force point along the tether, the force integrals
-(spline quadrature) and the roll / pitch torques are computed here.
+Version 1.0 
+Updated Author:
+Updated: 
+  
+
+This module is the first that quantifies the actual effects of the tether on other systems
+on the satellite, namely the ADCS response that it must be attuned for. The tether subjects a 
+torque to the satellite due to the forces it is subject to, where the ADCS is to apply a 
+restoring torque to maintain satellites orientation.
+
+It accounts for the tether attachment point relative to the satellite's centre of mass 
+and integrates the distributed Lorentz forces along the tether.
 """
 
 import numpy as np
@@ -15,23 +26,29 @@ from .integration import force_point_weights, sweep_mean
 
 
 def tether_lever_arm(L, satellite_end=None, attach_offset=0.0):
-    """Function s -> distance (m) from the satellite's centre of mass to the tether point at profile position s.
-    The satellite is at the s = L end of the current profile (where the model applies the bias and the
-    endpoint current is measured) unless config.TETHER_SATELLITE_END = 's0'. attach_offset is how far below the
-    centre of mass the tether is attached."""
-    end = config.TETHER_SATELLITE_END if satellite_end is None else satellite_end
-    if end == "s0":
-        return lambda s: attach_offset + np.asarray(s, dtype=float)
-    return lambda s: attach_offset + (L - np.asarray(s, dtype=float))
+    """  
+    Determines the distance between a satellites CoM and any point along the tether
+    
+    This allows the simulator software to calculate the moment contribution of forces 
+    at various positions along the tether
+    """
+    end = config.TETHER_SATELLITE_END if satellite_end is None else satellite_end   # uses config to figure which end of satellite is at end of satellite
+    if end == "s0":                                                                 # returns a function that calculates the lever arm at any position s of the tether
+        return lambda s: attach_offset + np.asarray(s, dtype=float)                 # calculates change depending on which end is attached to satellite
+    return lambda s: attach_offset + (L - np.asarray(s, dtype=float))               # attach offset accounts for distance between satellite CoM and tether attachment
 
 
 def adcs_restoring_torque(r, attach_offset=0.0, satellite_end=None):
-    """Integrate local force components and calculate tether-induced and ADCS torques.
-
-    Local axes: +x along-track, +y cross-track (+ left), +z up.
-    The tether attaches attach_offset metres below the centre of mass.
-
-    Tether-induced torque:
+    """
+    Integrates the distributed tether forces and calculates resultant satellite torque
+    and thus determines the opposing ADCS restoring torque. The torque acts across 2 planes
+    where these are,
+    
+        - roll:         due to forces in the cross track direction 
+        - pitch:        due to forces in the along track direction,
+        
+    Where they are respectively given by, tether-induced torque:
+        
         roll  = +attach_offset * Fy
         pitch = -attach_offset * Fx
 
@@ -39,34 +56,32 @@ def adcs_restoring_torque(r, attach_offset=0.0, satellite_end=None):
     fields retain their existing ADCS-restoring meaning.
     """
     L = r.p.length
-
-    # Resolve force bearings into the local along-track / cross-track frame, signed force per metre:
-    # +x along-track, +y left of travel.
-    travel_bearing = travel_bearings(r.cache.pts)
+    travel_bearing = travel_bearings(r.cache.pts)           # resolve forces into two local components
+                                                            # qx: along track force (+x)
+                                                            # qy: cross track force (+y, left of travel)
     qx, qy = along_cross_components(r.f_mag, r.f_dir, travel_bearing[:, None, None])
+    
 
-    # Integrate each component along the tether. A unit lever makes w_net the
-    # spline-integral weights and w_mid the ordinary midpoint-rule weights.
-    unit_lever = lambda s: np.ones_like(np.asarray(s, dtype=float))
-    w_net, _, w_mid = force_point_weights(r.s, L, unit_lever)
+    unit_lever = lambda s: np.ones_like(np.asarray(s, dtype=float)) # constant lever function 1
+    w_net, _, w_mid = force_point_weights(r.s, L, unit_lever)       # integrates forces along tether length
 
-    Fx = np.einsum("ijk,k->ij", qx, w_net)
-    Fy = np.einsum("ijk,k->ij", qy, w_net)
-    Fx_mid = np.einsum("ijk,k->ij", qx, w_mid)
-    Fy_mid = np.einsum("ijk,k->ij", qy, w_mid)
+    Fx = np.einsum("ijk,k->ij", qx, w_net)      # integrates the along track and cross track force 
+    Fy = np.einsum("ijk,k->ij", qy, w_net)      # distributions across the tether
+    Fx_mid = np.einsum("ijk,k->ij", qx, w_mid)  # calculates using both using the spline and midpoint approxiations
+    Fy_mid = np.einsum("ijk,k->ij", qy, w_mid)  # Fx and Fy are the respective toal force magnitudes
 
-    # Moment from the attachment position (0, 0, -attach_offset) crossed
-    # with the integrated force (Fx, Fy, 0).
-    tether_roll = attach_offset * Fy
-    tether_pitch = -attach_offset * Fx
-    tether_mag = np.hypot(tether_roll, tether_pitch)
+    tether_roll = attach_offset * Fy                    # calculates roll and pitch moments caused by tether attachment
+    tether_pitch = -attach_offset * Fx                  # offset from satellite CoM
+    tether_mag = np.hypot(tether_roll, tether_pitch)    # total torque resultant magnitude
 
-    tether_roll_mid = attach_offset * Fy_mid
+    ## IMPORTANT NOTE: IF ATTACHMENT_OFFSET = 0, torque is 0 as tether is attaches
+    ## directly through the CoM, meaning this simplified attachment offset model produces zero torque
+
+    tether_roll_mid = attach_offset * Fy_mid            # same thing using the midpoint rule
     tether_pitch_mid = -attach_offset * Fx_mid
     tether_mag_mid = np.hypot(tether_roll_mid, tether_pitch_mid)
 
-    # The ADCS torque required to restore the satellite is the opposite moment.
-    adcs_roll = -tether_roll
+    adcs_roll = -tether_roll            # ADCS restoring torque required. Simply reverse torque direction
     adcs_pitch = -tether_pitch
     adcs_mag = tether_mag
 
@@ -78,7 +93,6 @@ def adcs_restoring_torque(r, attach_offset=0.0, satellite_end=None):
         tether_mag=tether_mag,
         tether_roll_mid=tether_roll_mid,
         tether_pitch_mid=tether_pitch_mid,
-        # Existing names continue to mean ADCS restoring torque.
         roll=adcs_roll,
         pitch=adcs_pitch,
         mag=adcs_mag,
@@ -97,7 +111,9 @@ def adcs_restoring_torque(r, attach_offset=0.0, satellite_end=None):
 
 
 def adcs_summary_lines(r, T, i, j):
-    """Text summary of the ADCS torque at orbit point i and bias index j, for the tab and the console."""
+    """
+    Generates a text summary of the calculated ADCS torque at a particular orbital position and bias voltage.
+    """
     bias = r.V_bias[j]
     mean_roll, mean_pitch, mean_mag = sweep_mean(r, T.roll)[i], sweep_mean(r, T.pitch)[i], sweep_mean(r, T.mag)[i]
     peak = np.nanmax(T.mag[i]) if np.isfinite(T.mag[i]).any() else np.nan

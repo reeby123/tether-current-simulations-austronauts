@@ -1,3 +1,13 @@
+"""
+Filename: iri_wmm_determination.py
+Author: Areeb Nokhez
+Date: 2026-12-16
+
+Version 1.0
+Updated Author:
+Updated:
+"""
+
 import numpy as np
 from datetime import datetime
 import iricore
