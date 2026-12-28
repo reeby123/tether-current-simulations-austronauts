@@ -1,0 +1,9 @@
+numpy<2
+scipy<1.14
+matplotlib
+iricore
+bsk
+pymap3d
+PySide6-Essentials
+pyqtgraph
+PyOpenGL
